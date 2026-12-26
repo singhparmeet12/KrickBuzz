@@ -165,6 +165,40 @@ cd backend
 .\.venv\Scripts\python.exe manage.py test --verbosity=2
 ```
 
+## Frontend Setup (Next.js App Router — Phase 8)
+
+```powershell
+cd frontend
+
+# 1. Copy frontend environment template
+Copy-Item .env.example .env.local
+
+# 2. Install dependencies
+npm install
+
+# 3. Start development server (http://localhost:3000)
+npm run dev
+
+# 4. Run checks & production build
+npm run lint
+npm run typecheck
+npm run build
+```
+
+### Frontend Environment Variables (`frontend/.env.local`)
+- `NEXT_PUBLIC_API_BASE_URL` — Django REST API base URL (e.g. `http://localhost:8000`)
+- `NEXT_PUBLIC_WS_BASE_URL` — Native Channels WebSocket base URL (`ws://localhost:8000` locally, `wss://...` in production)
+- `INTERNAL_API_BASE_URL` — Optional server-side override used by Next.js `HttpOnly` cookie BFF Route Handlers (defaults to `NEXT_PUBLIC_API_BASE_URL`)
+
+### Local Development URLs (Full Stack)
+- Frontend: `http://localhost:3000` (match centre: `http://localhost:3000/matches/demo`)
+- Backend HTTP + WS: `http://localhost:8000` (`ws://localhost:8000/ws?matchId=demo&since=0`)
+- Background Simulator: `cd backend; .\.venv\Scripts\python.exe manage.py run_demo_simulator --match-id demo --interval 2.5`
+- Commentary Worker: `cd backend; .\.venv\Scripts\python.exe manage.py run_commentary_worker`
+
+### Auth Strategy Note
+The frontend authenticates via Next.js App Router Route Handlers (`/api/session/login`, `/api/session/signup`, `/api/session/me`, `/api/session/logout`) and protected proxy routes (`/api/proxy/matches/[id]/predictions`, `/api/proxy/matches/[id]/chat`). The Django JWT is stored strictly inside an `HttpOnly; SameSite=Lax` cookie (`Secure` in production) and is **never** placed in `localStorage` or exposed to browser JavaScript.
+
 ## Development Phases
 
 - [x] **Phase 1:** Repository setup, architecture, Django project, models, migrations, `/api/health`
@@ -174,6 +208,6 @@ cd backend
 - [x] **Phase 5:** Over predictions, authoritative Match-locked over locking, idempotent scoring (10/3/0), public leaderboard API, WS leaderboard broadcast
 - [x] **Phase 6:** Fan chat API, atomic Redis Lua rate limiting (5/10s), fail-closed Gemini moderation (`422` / `503`), WS `chat` broadcast
 - [x] **Phase 7:** Async PostgreSQL-queued Gemini ball commentary worker, WS `commentary` event, DB-grounded `POST /api/matches/:id/ask`
-- [ ] **Phase 8:** Premium dark mobile-first Next.js frontend
+- [x] **Phase 8:** Premium dark mobile-first Next.js frontend (`/`, `/matches/[id]`, `/login`, `/signup`) with `HttpOnly` cookie BFF auth & shared WS hook
 - [ ] **Phase 9:** Full automated test suite, 50-client WS load test & security review
 - [ ] **Phase 10:** Production deployment (Vercel + Render + Neon + Redis) & final docs
