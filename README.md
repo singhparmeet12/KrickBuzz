@@ -2,8 +2,8 @@
 
 Full-stack, real-time cricket match centre featuring live scorecards, ball-by-ball commentary, over predictions, fan leaderboard, moderated realtime chat, and grounded Gemini AI insights.
 
-- **Live Frontend URL:** `<DEPLOY_VERCEL_URL>` *(configure on Vercel after connecting repo)*
-- **Live Backend URL:** `<DEPLOY_RENDER_API_URL>` *(configure on Render via `render.yaml`)*
+- **Live Frontend URL:** https://krick-buzz-eosin.vercel.app/
+- **Live Backend URL:** https://krikbuzz-api-c24a.onrender.com (WebSocket: `wss://krikbuzz-api-c24a.onrender.com/ws?matchId=demo&since=0`)
 - **Repository:** https://github.com/singhparmeet12/KrickBuzz (`master`)
 
 ## Architecture & Authoritative Stack
@@ -170,18 +170,29 @@ npm run build
 
 ## Verified vs. Unverified Production Capabilities
 
+- **Verified live on deployed stack (Vercel + Render Free + Neon PostgreSQL + Upstash Redis):**
+  - Frontend routes (`/`, `/matches/demo`, `/login`, `/signup`): all **HTTP 200**; CORS header verified for `https://krick-buzz-eosin.vercel.app`.
+  - Backend health (`GET /api/health`): **HTTP 200 `{"status": "ok"}`**.
+  - Auth & RBAC: signup ignores client `role: "ADMIN"` (forces `FAN`, **201**), duplicate email **400**, wrong password **401**, login **200**, `POST /api/matches/demo/simulate` anon **401** / `FAN` **403**.
+  - Continuous simulator (`--loop --wait-for-lock`): runs independently across rolling deploys and loops matches while preserving strictly increasing `seq` (verified through `seq=548+`).
+  - Predictions & leaderboard: anon **401**, invalid bucket **400**, locked over **409**, valid future over **201**, duplicate **409**, public leaderboard exposes zero private fields.
+  - Upstash Redis live integration tests (`apps.chat.tests.RedisRateLimiterIntegrationTests`, `apps.matches.tests_ws.RedisIntegrationWebSocketTests`): **passed (`2.177s`)**.
+  - Single live `wss://` client: connected (`3.15s`), replayed missed balls in order without gaps/duplicates, and received live `ball` + `commentary` events.
+  - 50-client live `wss://` load test (`ws_load_test.py` after `6d9747b`):
+    - Run 1 (`since=538`): **`50/50` connected, `0` failed, `200` messages, `0` gaps, `0` duplicates, `0` out-of-order**.
+    - Run 2 (back-to-back pure-live `since=548` on Render Free): **`27/50` connected, `23` HTTP `502`**, `0` gaps/duplicates/out-of-order, `p50=2904.9ms` (cross-region Render US ↔ Neon SG ↔ Upstash Mumbai on 0.1 CPU Free tier).
+  - Live Gemini AI commentary: confirmed generating real AI output (`seq=384`, `status="GENERATED"`, `source="ai"`, `gemini-3.5-flash-lite`); `1a9ab29` added 429-aware cooldown (`30s`), non-retryable fast fallback, and RPM pacing (`6s`).
 - **Verified locally:**
   - `manage.py check`: `0` issues; `makemigrations --check --dry-run`: `No changes detected`.
-  - Backend automated tests: **`94 passed, 0 failed, 4 skipped`** (SQLite + `InMemoryChannelLayer` + mocked Gemini).
+  - Backend automated tests: **`97 passed, 0 failed, 4 skipped`** (SQLite + `InMemoryChannelLayer` + mocked Gemini; includes 3 new commentary quota/pacing tests in `1a9ab29`).
   - Frontend `npm run lint`, `npm run typecheck`, `npm run build`: **all passed** (`11/11` routes).
   - Single-process Daphne 50-client WS replay load test (`InMemoryChannelLayer`): **`50/50` connected in `0.64s`, `0` failed, `0` gaps, `0` duplicates, `0` out-of-order**.
   - Security checks: BFF Origin/CSRF guard, `MATCH_ID_RE` proxy validation, `HttpOnly` JWT cookie (no `localStorage`), secret scan clean.
-- **Unverified (require external cloud/local infrastructure):**
-  - Live Neon PostgreSQL migrations & multi-writer `SELECT ... FOR UPDATE` concurrency tests.
-  - Live Redis pub/sub broadcasting & Lua sliding-window rate-limiting tests.
-  - Live Gemini moderation, commentary, and Ask the Match calls with `GEMINI_API_KEY`.
-  - Live 50-client `wss://` broadcast latency over Redis with active simulator.
+- **Pending / unverified:**
+  - Live Gemini `POST /api/matches/demo/ask` (`200`/refusal) and `POST /api/matches/demo/chat` (`422` moderation / `429` burst) currently return fail-closed **`503`** in ~`3.3–3.9s` — needs inspection of the exact sanitized `status=... detail=...` line from Render logs (suspected free-tier Gemini quota exhaustion).
+  - Dedicated PostgreSQL multi-writer concurrency tests (`USE_POSTGRES_FOR_TESTS=true`, 2 skipped tests).
   - Interactive browser/responsive audit (`1440px` / `1024px` / `390px`) via Playwright or Chrome DevTools.
+  - Good-to-have **G2** (AI innings summary with 3 highlights) and Bonus features (push notifications, PWA offline, voice Ask) are not implemented.
 
 ## Known Limitations
 
