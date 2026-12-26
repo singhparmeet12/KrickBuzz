@@ -262,7 +262,29 @@ Every delivery is persisted inside a single PostgreSQL transaction using `SELECT
 - **Background Worker:** `python manage.py run_demo_simulator --match-id demo --interval 2.5 --loop` runs as a dedicated always-on worker connected to the same `DATABASE_URL` and `REDIS_URL`. Redis leader locking guarantees only one active simulator writes to `demo` even during rolling deploys.
 - **Channels Publisher (`apps/matches/realtime.py`):** Invoked exclusively inside `transaction.on_commit(...)` via `on_persisted` so rolled-back deliveries are never published and Redis failures are logged without aborting persistence.
 - **Race-Free Consumer (`apps/matches/consumers.py`):** Sets `_replaying = True` before calling `group_add`, streams persisted rows with `seq > since` in bounded batches (`REPLAY_BATCH_SIZE = 200`), drains buffered live events sorted by `seq` while deduplicating `<= _last_sent_seq`, and flips `_replaying = False` synchronously with no intervening `await`.
-- **Production Verification Requirements:** Local automated tests run on `InMemoryChannelLayer` + SQLite; live Redis (`channels_redis`), PostgreSQL row locking, and 50-client Daphne load testing (`backend/scripts/ws_load_test.py`) must be executed against running PostgreSQL and Redis instances.
+- **Production Verification Requirements:** Local automated tests run on `InMemoryChannelLayer` + SQLite; live Redis (`channels_redis`), PostgreSQL row locking, and 50-client Redis-backed Daphne load testing (`backend/scripts/ws_load_test.py`) must be executed against running PostgreSQL and Redis instances.
+
+### Production Deployment Topology (Phase 10)
+- **Frontend (Vercel):** Next.js 15 App Router (`frontend/vercel.json`) communicating with Django via `NEXT_PUBLIC_API_BASE_URL` (HTTPS REST), `NEXT_PUBLIC_WS_BASE_URL` (WSS `/ws`), and server-side `HttpOnly` cookie BFF Route Handlers (`INTERNAL_API_BASE_URL`).
+- **Backend (Render Blueprint — `render.yaml`):** Three independent Python 3.13 services:
+  1. `krikbuzz-api` — Daphne ASGI (`daphne -b 0.0.0.0 -p $PORT config.asgi:application`), `preDeployCommand: python manage.py migrate --noinput && python manage.py seed_demo_match`, health check `/api/health`.
+  2. `krikbuzz-simulator` — Dedicated single-leader worker (`python manage.py run_demo_simulator --match-id demo --interval 2.5 --loop`) guarded by Redis distributed locking (never run inside Daphne web workers).
+  3. `krikbuzz-commentary-worker` — Dedicated async commentary worker (`python manage.py run_commentary_worker --poll-seconds 1.0 --batch-size 10`) draining PostgreSQL's `AICommentary` queue.
+- **Neon PostgreSQL Connection Guidance:** Prefer the **direct** (non-pooled) connection string for migrations and `SELECT ... FOR UPDATE` row-locking workloads. If using a Neon `-pooler` (PgBouncer transaction mode) URL, keep `DB_CONN_MAX_AGE=0` (configured by default in `render.yaml`).
+- **Hard Production Guards (`DJANGO_DEBUG=false`):** Startup raises `RuntimeError` if `DJANGO_SECRET_KEY` is the dev default or `<32` chars, if `JWT_SECRET < 32` chars, if `DATABASE_URL` is unset, or if `REDIS_URL` is unset (zero SQLite or `InMemoryChannelLayer` production fallback).
+
+### Verified vs. Unverified Production Capabilities
+| Capability | Status | Details |
+|---|---|---|
+| Backend models, rules, REST APIs, RBAC, scoring, chat/AI logic | **Verified (local)** | `manage.py check`, `makemigrations --check --dry-run`, `94 passed, 0 failed, 4 skipped` |
+| Production deploy checks (`check --deploy`) | **Verified (local config)** | Validated with `DJANGO_DEBUG=false` and placeholder prod env vars |
+| Frontend lint, typecheck, production build | **Verified (local)** | `eslint` `0` errors, `tsc --noEmit` `0` errors, `next build` `11/11` routes |
+| Single-process Daphne WS replay (50 concurrent clients) | **Verified (local, no Redis)** | `50/50` connected in `0.64s`, `0` gaps/dupes/ordering errors |
+| Live Neon PostgreSQL migrations & concurrency locking | **Unverified** | Requires cloud/local PostgreSQL (`test_postgresql_*` skipped) |
+| Live Redis pub/sub & Lua rate limiting | **Unverified** | Requires `REDIS_URL` / `TEST_REDIS_URL` (skipped locally) |
+| Live Gemini API moderation, commentary & Ask the Match | **Unverified** | All automated tests mock `google-genai` |
+| Live 50-client WS broadcast latency over Redis + simulator | **Unverified** | Requires deployed Daphne + Redis + running simulator |
+| Interactive browser/responsive audit (`1440`/`1024`/`390px`) | **Unverified** | Playwright & Chrome remote debugging unavailable locally |
 
 ### Race-Free Replay Algorithm (`since=N`)
 1. Client connects to `/ws?matchId=demo&since=N`.

@@ -1,0 +1,126 @@
+# Render Blueprint — Krikbuzz Live (Backend ASGI + Independent Workers)
+# Deploy from repository root on Render.
+# Set all `sync: false` secrets securely in the Render dashboard.
+# Database: Neon PostgreSQL (DATABASE_URL with ?sslmode=require)
+# Redis: Managed Redis supporting Lua scripts (REDIS_URL, e.g. Render Key Value / Upstash)
+
+services:
+  # 1. Public HTTP REST + Native WebSocket ASGI server (Daphne)
+  - type: web
+    name: krikbuzz-api
+    runtime: python
+    rootDir: backend
+    buildCommand: bash build.sh
+    preDeployCommand: python manage.py migrate --noinput && python manage.py seed_demo_match
+    startCommand: daphne -b 0.0.0.0 -p $PORT config.asgi:application
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.2"
+      - key: DJANGO_DEBUG
+        value: "false"
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DJANGO_ALLOWED_HOSTS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_CONN_MAX_AGE
+        value: "0"
+      - key: REDIS_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: BACKEND_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: CSRF_TRUSTED_ORIGINS
+        sync: false
+      - key: ADMIN_BOOTSTRAP_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: "gemini-2.5-flash"
+      - key: GEMINI_TIMEOUT_MS
+        value: "5000"
+      - key: DJANGO_SECURE_SSL_REDIRECT
+        value: "true"
+
+  # 2. Always-on single-leader continuous cricket ball simulator
+  - type: worker
+    name: krikbuzz-simulator
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python manage.py run_demo_simulator --match-id demo --interval 2.5 --loop
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.2"
+      - key: DJANGO_DEBUG
+        value: "false"
+      - key: DJANGO_SECRET_KEY
+        fromService:
+          type: web
+          name: krikbuzz-api
+          envVarKey: DJANGO_SECRET_KEY
+      - key: JWT_SECRET
+        fromService:
+          type: web
+          name: krikbuzz-api
+          envVarKey: JWT_SECRET
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_CONN_MAX_AGE
+        value: "0"
+      - key: REDIS_URL
+        sync: false
+      - key: SIMULATOR_MATCH_ID
+        value: "demo"
+      - key: SIMULATOR_INTERVAL_SECONDS
+        value: "2.5"
+
+  # 3. Always-on asynchronous Gemini ball commentary worker
+  - type: worker
+    name: krikbuzz-commentary-worker
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python manage.py run_commentary_worker --poll-seconds 1.0 --batch-size 10
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.2"
+      - key: DJANGO_DEBUG
+        value: "false"
+      - key: DJANGO_SECRET_KEY
+        fromService:
+          type: web
+          name: krikbuzz-api
+          envVarKey: DJANGO_SECRET_KEY
+      - key: JWT_SECRET
+        fromService:
+          type: web
+          name: krikbuzz-api
+          envVarKey: JWT_SECRET
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_CONN_MAX_AGE
+        value: "0"
+      - key: REDIS_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: "gemini-2.5-flash"
+      - key: GEMINI_TIMEOUT_MS
+        value: "5000"
+      - key: COMMENTARY_MAX_RETRIES
+        value: "3"
+      - key: COMMENTARY_ALLOW_FALLBACK
+        value: "true"

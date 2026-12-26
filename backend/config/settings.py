@@ -31,6 +31,9 @@ ALLOWED_HOSTS = [
     for h in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
     if h.strip()
 ]
+_render_host = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+if _render_host and _render_host not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_render_host)
 
 # Detect test execution so local tests never accidentally depend on remote services.
 TESTING = "test" in sys.argv
@@ -104,12 +107,13 @@ ASGI_APPLICATION = "config.asgi.application"
 # Database (PostgreSQL / Neon primary; SQLite fallback for local dev/test)
 # ---------------------------------------------------------------------------
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_CONN_MAX_AGE = int(os.getenv("DB_CONN_MAX_AGE", "600"))
 
 if DATABASE_URL and not (TESTING and os.getenv("USE_POSTGRES_FOR_TESTS", "").lower() != "true"):
     DATABASES = {
         "default": dj_database_url.parse(
             DATABASE_URL,
-            conn_max_age=600,
+            conn_max_age=DB_CONN_MAX_AGE,
             conn_health_checks=True,
         )
     }
@@ -165,6 +169,11 @@ JWT_SECRET = os.getenv("JWT_SECRET", SECRET_KEY)
 JWT_ACCESS_TTL_MINUTES = int(os.getenv("JWT_ACCESS_TTL_MINUTES", "60"))
 JWT_REFRESH_TTL_DAYS = int(os.getenv("JWT_REFRESH_TTL_DAYS", "7"))
 
+if not DEBUG and not TESTING and len(JWT_SECRET) < 32:
+    raise RuntimeError(
+        "JWT_SECRET must be at least 32 characters when DJANGO_DEBUG is false."
+    )
+
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=JWT_ACCESS_TTL_MINUTES),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=JWT_REFRESH_TTL_DAYS),
@@ -192,6 +201,10 @@ if REDIS_URL and not TESTING:
         },
     }
 else:
+    if not DEBUG and not TESTING:
+        raise RuntimeError(
+            "REDIS_URL must be configured when DJANGO_DEBUG is false (InMemoryChannelLayer is disabled in production)."
+        )
     CHANNEL_LAYERS = {
         "default": {
             "BACKEND": "channels.layers.InMemoryChannelLayer",
@@ -208,6 +221,12 @@ CORS_ALLOWED_ORIGINS = [
 ]
 CORS_ALLOW_CREDENTIALS = True
 
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CSRF_TRUSTED_ORIGINS", os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000")).split(",")
+    if origin.strip()
+]
+
 # Request body size limit (1 MB) to prevent abuse.
 DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
 
@@ -218,6 +237,10 @@ if not DEBUG and not TESTING:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
+    SECURE_SSL_REDIRECT = os.getenv("DJANGO_SECURE_SSL_REDIRECT", "false").lower() in ("1", "true", "yes")
+    SECURE_HSTS_SECONDS = int(os.getenv("DJANGO_SECURE_HSTS_SECONDS", "31536000"))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
 
 # ---------------------------------------------------------------------------
 # Internationalization & Static Files
