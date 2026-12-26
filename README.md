@@ -181,15 +181,19 @@ npm run build
   - 50-client live `wss://` load test (`ws_load_test.py` after `6d9747b`):
     - Run 1 (`since=538`): **`50/50` connected, `0` failed, `200` messages, `0` gaps, `0` duplicates, `0` out-of-order**.
     - Run 2 (back-to-back pure-live `since=548` on Render Free): **`27/50` connected, `23` HTTP `502`**, `0` gaps/duplicates/out-of-order, `p50=2904.9ms` (cross-region Render US ↔ Neon SG ↔ Upstash Mumbai on 0.1 CPU Free tier).
-  - Live Gemini AI commentary: confirmed generating real AI output (`seq=384`, `status="GENERATED"`, `source="ai"`, `gemini-3.5-flash-lite`); `1a9ab29` added 429-aware cooldown (`30s`), non-retryable fast fallback, and RPM pacing (`6s`).
+  - Live Gemini AI features (Free Tier `gemini-3.5-flash-lite` on Render):
+    - `POST /api/matches/demo/ask` (grounded score/run rate): **HTTP 200** (`4.31s`), exact match with persisted DB stats (`58/0`, `4.3 ov`, `RR 12.89`).
+    - `POST /api/matches/demo/ask` (unavailable toss/humidity): **HTTP 200** (`5.03s`), explicit refusal (*"The available match data does not contain that information."*).
+    - `POST /api/matches/demo/chat` (abusive message): **HTTP 422** (`category: "threat"`).
+    - `POST /api/matches/demo/chat` (6 **concurrent** clean requests in 10s via Upstash Redis Lua): **`5× HTTP 201, 1× HTTP 429` (`Retry-After: 10`)**.
+    - Live Gemini AI commentary: confirmed generating real AI output (`seq=384`, `status="GENERATED"`, `source="ai"`); `COMMENTARY_MIN_INTERVAL_SECONDS=300` keeps background usage within the 500 req/day Free Tier limit (with 429 daily-quota backoff and `AQ.`/`AIza` redaction).
 - **Verified locally:**
   - `manage.py check`: `0` issues; `makemigrations --check --dry-run`: `No changes detected`.
-  - Backend automated tests: **`97 passed, 0 failed, 4 skipped`** (SQLite + `InMemoryChannelLayer` + mocked Gemini; includes 3 new commentary quota/pacing tests in `1a9ab29`).
+  - Backend automated tests: **`97 passed, 0 failed, 4 skipped`** (SQLite + `InMemoryChannelLayer` + mocked Gemini; `apps.ai` 14/14 re-verified after `6f769cc`).
   - Frontend `npm run lint`, `npm run typecheck`, `npm run build`: **all passed** (`11/11` routes).
   - Single-process Daphne 50-client WS replay load test (`InMemoryChannelLayer`): **`50/50` connected in `0.64s`, `0` failed, `0` gaps, `0` duplicates, `0` out-of-order**.
   - Security checks: BFF Origin/CSRF guard, `MATCH_ID_RE` proxy validation, `HttpOnly` JWT cookie (no `localStorage`), secret scan clean.
 - **Pending / unverified:**
-  - Live Gemini `POST /api/matches/demo/ask` (`200`/refusal) and `POST /api/matches/demo/chat` (`422` moderation / `429` burst) currently return fail-closed **`503`** in ~`3.3–3.9s` — needs inspection of the exact sanitized `status=... detail=...` line from Render logs (suspected free-tier Gemini quota exhaustion).
   - Dedicated PostgreSQL multi-writer concurrency tests (`USE_POSTGRES_FOR_TESTS=true`, 2 skipped tests).
   - Interactive browser/responsive audit (`1440px` / `1024px` / `390px`) via Playwright or Chrome DevTools.
   - Good-to-have **G2** (AI innings summary with 3 highlights) and Bonus features (push notifications, PWA offline, voice Ask) are not implemented.
