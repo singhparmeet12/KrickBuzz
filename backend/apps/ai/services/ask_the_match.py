@@ -218,7 +218,7 @@ def ask_the_match(
     question = normalize_question(raw_question)
     context = build_match_context(match_id)
 
-    model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+    model_name = getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite")
     timeout_ms = max(int(getattr(settings, "GEMINI_TIMEOUT_MS", 15000)), 10000)
 
     if client is None:

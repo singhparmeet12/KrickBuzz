@@ -15,6 +15,7 @@ Architecture:
 
 import json
 import logging
+import time
 
 from django.conf import settings
 from django.db import transaction
@@ -100,7 +101,7 @@ def build_fallback_commentary(ball: Ball) -> str:
 
 def _generate_with_gemini(context: dict, *, client=None) -> tuple[str, str]:
     """Call Gemini to produce one short grounded commentary sentence."""
-    model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+    model_name = getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite")
     timeout_ms = max(int(getattr(settings, "GEMINI_TIMEOUT_MS", 15000)), 10000)
 
     if client is None:
@@ -160,17 +161,48 @@ def _broadcast_commentary(ball: Ball, commentary: AICommentary) -> None:
     )
 
 
+def _classify_gemini_error(exc: Exception) -> tuple[bool, bool, str]:
+    """
+    Classify a Gemini exception into (is_rate_limited, is_non_retryable, safe_name).
+
+    Rate limits (429 / RESOURCE_EXHAUSTED) and non-transient client errors
+    (400/401/403/404) should NOT burn immediate per-ball retries, because
+    retrying wastes free-tier RPM quota needed by live Chat Moderation and
+    Ask the Match.
+    """
+    status_code = getattr(exc, "code", None)
+    status_label = str(getattr(exc, "status", "") or "")
+    message_text = str(getattr(exc, "message", "") or "")
+    combined = f"{status_code} {status_label} {message_text}".upper()
+
+    is_rate_limited = (
+        status_code == 429
+        or "RESOURCE_EXHAUSTED" in combined
+        or "RATE LIMIT" in combined
+        or "RATE_LIMIT" in combined
+        or "QUOTA" in combined
+    )
+    is_non_retryable = status_code in (400, 401, 403, 404)
+    return is_rate_limited, is_non_retryable, type(exc).__name__[:255]
+
+
 def process_commentary_job(
     ball_id,
     *,
     client=None,
     allow_fallback: bool | None = None,
     max_retries: int | None = None,
+    skip_ai: bool = False,
+    skip_reason: str = "Paced",
+    on_rate_limit=None,
 ) -> AICommentary | None:
     """
     Process one commentary job safely with duplicate protection and bounded retries.
 
     Never holds a database lock during the Gemini network call.
+    When `skip_ai=True`, immediately persists a clearly labeled fallback (or
+    leaves FAILED if fallback disabled) without calling Gemini so the live feed
+    never lags during rate-limit cooldowns or RPM pacing.
     """
     retries_cap = (
         int(max_retries)
@@ -197,29 +229,39 @@ def process_commentary_job(
     if commentary.status == AICommentary.Status.FAILED and commentary.retry_count >= retries_cap:
         return commentary
 
-    context = _build_ball_context(ball)
-
-    # Step 2: Call Gemini outside any DB transaction/lock.
+    # Step 2: Call Gemini outside any DB transaction/lock (unless paced/cooling down).
     generated_text: str | None = None
     model_name = ""
     error_note = ""
-    try:
-        generated_text, model_name = _generate_with_gemini(context, client=client)
-    except Exception as exc:
-        # Store only safe error summary (never API keys or prompts).
-        status_code = getattr(exc, "code", None)
-        reason = getattr(exc, "message", "") or ""
-        if "AIza" in str(reason):
-            reason = "redacted"
-        error_note = f"{type(exc).__name__}"[:255]
-        logger.warning(
-            "Gemini commentary attempt failed | match=%s seq=%d error=%s status=%s detail=%s",
-            ball.match_id,
-            ball.seq,
-            error_note,
-            status_code,
-            str(reason)[:160],
-        )
+    fast_fallback = False
+
+    if skip_ai:
+        error_note = skip_reason[:255]
+        fast_fallback = True
+    else:
+        context = _build_ball_context(ball)
+        try:
+            generated_text, model_name = _generate_with_gemini(context, client=client)
+        except Exception as exc:
+            is_rate_limited, is_non_retryable, error_name = _classify_gemini_error(exc)
+            # Store only safe error summary (never API keys or prompts).
+            status_code = getattr(exc, "code", None)
+            reason = getattr(exc, "message", "") or ""
+            if "AIza" in str(reason):
+                reason = "redacted"
+            error_note = error_name
+            fast_fallback = is_rate_limited or is_non_retryable
+            logger.warning(
+                "Gemini commentary attempt failed | match=%s seq=%d error=%s status=%s rate_limited=%s detail=%s",
+                ball.match_id,
+                ball.seq,
+                error_note,
+                status_code,
+                is_rate_limited,
+                str(reason)[:160],
+            )
+            if is_rate_limited and on_rate_limit is not None:
+                on_rate_limit()
 
     # Step 3: Persist outcome atomically with row lock + double-check duplicate protection.
     should_broadcast = False
@@ -238,7 +280,7 @@ def process_commentary_job(
         else:
             locked.retry_count += 1
             locked.error_message = error_note
-            if locked.retry_count >= retries_cap:
+            if fast_fallback or locked.retry_count >= retries_cap:
                 if use_fallback:
                     locked.text = build_fallback_commentary(ball)
                     locked.status = AICommentary.Status.FALLBACK
@@ -271,28 +313,75 @@ def process_pending_commentary_batch(
     client=None,
     allow_fallback: bool | None = None,
     max_retries: int | None = None,
+    min_interval_seconds: float = 0.0,
+    rate_limit_cooldown_seconds: float = 0.0,
+    state: dict | None = None,
 ) -> int:
-    """Process up to `limit` pending commentary jobs oldest-first."""
+    """
+    Process up to `limit` pending commentary jobs.
+
+    When `state` (a mutable dict holding `last_ai_call_at` and `cooldown_until`)
+    is provided by the long-running worker:
+    - Jobs arriving during a 429 cooldown or within `min_interval_seconds` are
+      immediately finalized with labeled deterministic FALLBACK (zero Gemini calls)
+      so the live feed never lags and interactive Chat/Ask retain RPM headroom.
+    - Jobs are picked newest-first when pacing is enabled so live moments aren't
+      stuck behind stale backlog.
+    """
     retries_cap = (
         int(max_retries)
         if max_retries is not None
         else int(getattr(settings, "COMMENTARY_MAX_RETRIES", 3))
     )
+    order_fields = ("-created_at", "-id") if min_interval_seconds > 0 else ("created_at", "id")
     ball_ids = list(
         AICommentary.objects.filter(
             status=AICommentary.Status.PENDING,
             retry_count__lt=retries_cap,
         )
-        .order_by("created_at", "id")
+        .order_by(*order_fields)
         .values_list("ball_id", flat=True)[:limit]
     )
+
     processed = 0
     for ball_id in ball_ids:
+        now = time.monotonic()
+        skip_ai = False
+        skip_reason = "Paced"
+
+        if state is not None:
+            cooldown_until = float(state.get("cooldown_until", 0.0))
+            last_ai_call_at = state.get("last_ai_call_at")
+            if now < cooldown_until:
+                skip_ai = True
+                skip_reason = "RateLimitCooldown"
+            elif (
+                min_interval_seconds > 0
+                and last_ai_call_at is not None
+                and (now - float(last_ai_call_at)) < min_interval_seconds
+            ):
+                skip_ai = True
+                skip_reason = "Paced"
+
+        def _mark_rate_limited():
+            if state is not None and rate_limit_cooldown_seconds > 0:
+                state["cooldown_until"] = time.monotonic() + rate_limit_cooldown_seconds
+                logger.warning(
+                    "Entering commentary Gemini cooldown for %.1fs due to rate limit.",
+                    rate_limit_cooldown_seconds,
+                )
+
+        if state is not None and not skip_ai:
+            state["last_ai_call_at"] = time.monotonic()
+
         process_commentary_job(
             ball_id,
             client=client,
             allow_fallback=allow_fallback,
             max_retries=retries_cap,
+            skip_ai=skip_ai,
+            skip_reason=skip_reason,
+            on_rate_limit=_mark_rate_limited,
         )
         processed += 1
     return processed

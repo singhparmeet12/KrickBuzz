@@ -204,12 +204,97 @@ class AsyncCommentaryPipelineTests(TransactionTestCase):
     @override_settings(GEMINI_API_KEY="")
     def test_commentary_worker_command_once(self):
         record_delivery("demo", DeliverySpec(batter_runs=0), on_persisted=publish_delivery_event)
-        with patch("apps.ai.services.commentary._generate_with_gemini", return_value=("Quiet dot ball.", "gemini-2.5-flash")):
+        with patch("apps.ai.services.commentary._generate_with_gemini", return_value=("Quiet dot ball.", "gemini-3.5-flash-lite")):
             call_command("run_commentary_worker", "--once", "--batch-size", "5", stdout=StringIO())
 
         comm = AICommentary.objects.get(ball__seq=1)
         self.assertEqual(comm.status, AICommentary.Status.GENERATED)
         self.assertEqual(comm.text, "Quiet dot ball.")
+
+    def test_rate_limit_429_fast_fallback_and_enters_cooldown(self):
+        class FakeRateLimitError(RuntimeError):
+            code = 429
+            status = "RESOURCE_EXHAUSTED"
+            message = "Quota exceeded for quota metric"
+
+        record_delivery("demo", DeliverySpec(batter_runs=1), on_persisted=publish_delivery_event)
+        record_delivery("demo", DeliverySpec(batter_runs=4), on_persisted=publish_delivery_event)
+        record_delivery("demo", DeliverySpec(batter_runs=0), on_persisted=publish_delivery_event)
+
+        failing = MagicMock()
+        failing.models.generate_content.side_effect = FakeRateLimitError("429")
+        worker_state = {"last_ai_call_at": None, "cooldown_until": 0.0}
+
+        with override_settings(GEMINI_API_KEY="test-key"):
+            count = process_pending_commentary_batch(
+                limit=10,
+                client=failing,
+                allow_fallback=True,
+                max_retries=3,
+                min_interval_seconds=6.0,
+                rate_limit_cooldown_seconds=30.0,
+                state=worker_state,
+            )
+
+        self.assertEqual(count, 3)
+        # Only 1 Gemini call fired across all 3 pending jobs; cooldown halted the rest!
+        self.assertEqual(failing.models.generate_content.call_count, 1)
+        self.assertGreater(worker_state["cooldown_until"], 0.0)
+        # All 3 jobs are finalized with labeled FALLBACK (no PENDING backlog, no 3x retry spam).
+        self.assertEqual(
+            AICommentary.objects.filter(status=AICommentary.Status.FALLBACK).count(), 3
+        )
+        self.assertEqual(
+            AICommentary.objects.filter(model_name="deterministic-fallback").count(), 3
+        )
+
+    def test_non_retryable_400_falls_back_immediately(self):
+        class FakeBadRequestError(RuntimeError):
+            code = 400
+            status = "INVALID_ARGUMENT"
+            message = "Bad request"
+
+        event = record_delivery("demo", DeliverySpec(batter_runs=2), on_persisted=publish_delivery_event)
+        ball = Ball.objects.get(match=self.match, seq=event.seq)
+        failing = MagicMock()
+        failing.models.generate_content.side_effect = FakeBadRequestError("400")
+
+        saved = process_commentary_job(
+            ball.id,
+            client=failing,
+            allow_fallback=True,
+            max_retries=3,
+        )
+        self.assertEqual(saved.status, AICommentary.Status.FALLBACK)
+        self.assertEqual(saved.retry_count, 1)
+        self.assertEqual(failing.models.generate_content.call_count, 1)
+
+    def test_pacing_min_interval_limits_ai_calls_without_backlog(self):
+        record_delivery("demo", DeliverySpec(batter_runs=0), on_persisted=publish_delivery_event)
+        record_delivery("demo", DeliverySpec(batter_runs=6), on_persisted=publish_delivery_event)
+
+        fake_client = _mock_genai("Smashed over long-on for a massive six!")
+        worker_state = {"last_ai_call_at": None, "cooldown_until": 0.0}
+
+        with override_settings(GEMINI_API_KEY="test-key"):
+            count = process_pending_commentary_batch(
+                limit=10,
+                client=fake_client,
+                allow_fallback=True,
+                max_retries=3,
+                min_interval_seconds=60.0,
+                rate_limit_cooldown_seconds=30.0,
+                state=worker_state,
+            )
+
+        self.assertEqual(count, 2)
+        self.assertEqual(fake_client.models.generate_content.call_count, 1)
+        # Newest ball (seq=2, the six!) got AI commentary; older ball got labeled FALLBACK.
+        c2 = AICommentary.objects.get(ball__seq=2)
+        c1 = AICommentary.objects.get(ball__seq=1)
+        self.assertEqual(c2.status, AICommentary.Status.GENERATED)
+        self.assertEqual(c1.status, AICommentary.Status.FALLBACK)
+        self.assertEqual(c1.error_message, "Paced")
 
 
 class AskTheMatchAPITests(TestCase):

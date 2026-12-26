@@ -43,6 +43,18 @@ class Command(BaseCommand):
             help="Maximum pending jobs processed per poll cycle.",
         )
         parser.add_argument(
+            "--min-interval",
+            type=float,
+            default=settings.COMMENTARY_MIN_INTERVAL_SECONDS,
+            help="Minimum seconds between background Gemini commentary calls (0 disables pacing).",
+        )
+        parser.add_argument(
+            "--rate-limit-cooldown",
+            type=float,
+            default=settings.COMMENTARY_RATE_LIMIT_COOLDOWN_SECONDS,
+            help="Seconds to pause background Gemini calls after a 429 quota error.",
+        )
+        parser.add_argument(
             "--once",
             action="store_true",
             help="Process a single batch and exit (useful for tests/smoke runs).",
@@ -55,6 +67,8 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         poll_seconds: float = max(float(options["poll_seconds"]), 0.1)
         batch_size: int = max(int(options["batch_size"]), 1)
+        min_interval: float = max(float(options["min_interval"]), 0.0)
+        rate_limit_cooldown: float = max(float(options["rate_limit_cooldown"]), 0.0)
         run_once: bool = bool(options["once"])
 
         try:
@@ -64,16 +78,24 @@ class Command(BaseCommand):
             pass
 
         logger.info(
-            "Commentary worker started | poll=%.2fs batch_size=%d once=%s",
+            "Commentary worker started | poll=%.2fs batch_size=%d min_interval=%.1fs cooldown=%.1fs once=%s",
             poll_seconds,
             batch_size,
+            min_interval,
+            rate_limit_cooldown,
             run_once,
         )
 
+        worker_state: dict = {"last_ai_call_at": None, "cooldown_until": 0.0}
         total_processed = 0
         while not self._stop_requested:
             try:
-                count = process_pending_commentary_batch(limit=batch_size)
+                count = process_pending_commentary_batch(
+                    limit=batch_size,
+                    min_interval_seconds=min_interval,
+                    rate_limit_cooldown_seconds=rate_limit_cooldown,
+                    state=worker_state,
+                )
                 total_processed += count
                 if count > 0:
                     logger.info("Processed %d commentary job(s).", count)
