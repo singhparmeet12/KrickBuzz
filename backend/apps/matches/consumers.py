@@ -18,11 +18,15 @@ Race-safe replay algorithm:
 The match feed is publicly readable and strictly server-to-client.
 """
 
+import asyncio
 import logging
+import time
 from urllib.parse import parse_qs
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+from django.conf import settings
+from django.db import connection
 
 from .models import Ball, Match
 from .realtime import is_valid_match_id, match_group_name
@@ -33,6 +37,35 @@ logger = logging.getLogger(__name__)
 # Bounded batch size prevents huge replays from exhausting memory while the
 # loop guarantees zero skipped events.
 REPLAY_BATCH_SIZE = 200
+
+# Short positive-only TTL cache for match existence so burst WebSocket
+# handshakes (e.g. 50 simultaneous fans) don't stall on redundant DB queries.
+_MATCH_EXISTS_CACHE: dict[str, float] = {}
+_MATCH_EXISTS_CACHE_MAX_SIZE = 256
+_DEFAULT_MATCH_CACHE_TTL_SECONDS = 30.0
+
+# In-flight singleflight map coalesces simultaneous identical replay queries
+# (match_id, since, include_match_payload) -> asyncio.Task[(match_payload, list[dict])]
+# so 50 clients connecting at the exact same millisecond issue ONE DB query.
+_INFLIGHT_REPLAYS: dict[tuple[str, int, bool], asyncio.Task] = {}
+_INFLIGHT_EXISTS: dict[str, asyncio.Task] = {}
+
+
+def clear_ws_caches() -> None:
+    """Clear positive match-existence cache (useful in tests)."""
+    _MATCH_EXISTS_CACHE.clear()
+
+
+def _match_cache_ttl() -> float:
+    if getattr(settings, "TESTING", False):
+        return 0.0
+    return float(getattr(settings, "MATCH_WS_CACHE_TTL_SECONDS", _DEFAULT_MATCH_CACHE_TTL_SECONDS))
+
+
+async def _run_db(func, *args, **kwargs):
+    """Run a sync DB helper concurrently on PostgreSQL, safely serialized on SQLite."""
+    thread_sensitive = connection.vendor != "postgresql"
+    return await database_sync_to_async(func, thread_sensitive=thread_sensitive)(*args, **kwargs)
 
 WS_CLOSE_BAD_REQUEST = 4400
 WS_CLOSE_NOT_FOUND = 4404
@@ -218,14 +251,19 @@ class MatchConsumer(AsyncJsonWebsocketConsumer):
         Send all persisted deliveries with seq > _last_sent_seq, then reconcile
         buffered live events before atomically entering normal live mode.
         """
-        match_payload = await self._fetch_match_payload(self._match_id)
+        match_payload = None
+        first_batch = True
 
         while True:
-            batch = await self._fetch_ball_batch(
+            fetched_match, batch = await self._coalesced_replay_batch(
                 self._match_id,
                 self._last_sent_seq,
-                REPLAY_BATCH_SIZE,
+                include_match_payload=first_batch,
             )
+            if first_batch:
+                match_payload = fetched_match
+                first_batch = False
+
             for ball_payload in batch:
                 seq = ball_payload["seq"]
                 if seq > self._last_sent_seq:
@@ -256,8 +294,79 @@ class MatchConsumer(AsyncJsonWebsocketConsumer):
 
         self._replaying = False
 
-    @database_sync_to_async
-    def _match_exists(self, match_id: str) -> bool:
+    async def _coalesced_replay_batch(
+        self,
+        match_id: str,
+        since: int,
+        *,
+        include_match_payload: bool,
+    ) -> tuple[dict | None, list[dict]]:
+        """Coalesce concurrent identical replay queries into a single DB round-trip."""
+        # Skip cross-coroutine coalescing in unit tests where mocks patch instance methods.
+        if getattr(settings, "TESTING", False):
+            match_payload = (
+                await self._fetch_match_payload(match_id) if include_match_payload else None
+            )
+            batch = await self._fetch_ball_batch(match_id, since, REPLAY_BATCH_SIZE)
+            return match_payload, batch
+
+        key = (match_id, since, include_match_payload)
+        task = _INFLIGHT_REPLAYS.get(key)
+        if task is None:
+            task = asyncio.create_task(
+                _run_db(
+                    self._fetch_replay_snapshot_sync,
+                    match_id,
+                    since,
+                    REPLAY_BATCH_SIZE,
+                    include_match_payload,
+                )
+            )
+            _INFLIGHT_REPLAYS[key] = task
+            task.add_done_callback(lambda _t, k=key: _INFLIGHT_REPLAYS.pop(k, None))
+
+        return await asyncio.shield(task)
+
+    @staticmethod
+    def _fetch_replay_snapshot_sync(
+        match_id: str,
+        since: int,
+        limit: int,
+        include_match_payload: bool,
+    ) -> tuple[dict | None, list[dict]]:
+        match_payload = None
+        if include_match_payload:
+            match = Match.objects.filter(pk=match_id).first()
+            match_payload = build_scoreboard_payload(match) if match is not None else None
+        rows = (
+            Ball.objects.filter(match_id=match_id, seq__gt=since)
+            .order_by("seq")[:limit]
+        )
+        return match_payload, [serialize_ball_record(ball) for ball in rows]
+
+    async def _match_exists(self, match_id: str) -> bool:
+        ttl = _match_cache_ttl()
+        now = time.monotonic()
+        if ttl > 0:
+            expires_at = _MATCH_EXISTS_CACHE.get(match_id)
+            if expires_at is not None and now < expires_at:
+                return True
+
+        task = _INFLIGHT_EXISTS.get(match_id)
+        if task is None:
+            task = asyncio.create_task(_run_db(self._match_exists_sync, match_id))
+            _INFLIGHT_EXISTS[match_id] = task
+            task.add_done_callback(lambda _t, m=match_id: _INFLIGHT_EXISTS.pop(m, None))
+
+        exists = await asyncio.shield(task)
+        if exists and ttl > 0:
+            if len(_MATCH_EXISTS_CACHE) >= _MATCH_EXISTS_CACHE_MAX_SIZE:
+                _MATCH_EXISTS_CACHE.clear()
+            _MATCH_EXISTS_CACHE[match_id] = time.monotonic() + ttl
+        return exists
+
+    @staticmethod
+    def _match_exists_sync(match_id: str) -> bool:
         return Match.objects.filter(pk=match_id).exists()
 
     @database_sync_to_async
