@@ -101,7 +101,7 @@ def build_fallback_commentary(ball: Ball) -> str:
 def _generate_with_gemini(context: dict, *, client=None) -> tuple[str, str]:
     """Call Gemini to produce one short grounded commentary sentence."""
     model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
-    timeout_ms = int(getattr(settings, "GEMINI_TIMEOUT_MS", 5000))
+    timeout_ms = max(int(getattr(settings, "GEMINI_TIMEOUT_MS", 15000)), 10000)
 
     if client is None:
         api_key = getattr(settings, "GEMINI_API_KEY", "").strip()

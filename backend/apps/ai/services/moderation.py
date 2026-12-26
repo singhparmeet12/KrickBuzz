@@ -90,7 +90,7 @@ def moderate_chat_message(
     API keys, or raw provider exceptions to callers.
     """
     model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
-    timeout_ms = int(getattr(settings, "GEMINI_TIMEOUT_MS", 5000))
+    timeout_ms = max(int(getattr(settings, "GEMINI_TIMEOUT_MS", 15000)), 10000)
 
     if client is None:
         api_key = getattr(settings, "GEMINI_API_KEY", "").strip()
