@@ -206,9 +206,10 @@ Business logic lives inside `apps/<app>/services/` modules rather than DRF views
 | Method & Path | Auth | Phase | Description |
 |---|---|---|---|
 | `GET /api/health` | Public | 1 (Done) | Returns `{"status": "ok"}` |
-| `POST /api/auth/signup` | Public | 2 | Always creates `FAN` user; returns JWT token + user |
-| `POST /api/auth/login` | Public | 2 | Returns JWT token + user |
-| `GET /api/matches` | Public | 2 | Lists matches including `demo` |
+| `POST /api/auth/signup` | Public | 2 (Done) | Always creates `FAN` user; returns JWT `token` + `user` |
+| `POST /api/auth/login` | Public | 2 (Done) | Returns JWT `token` + `user`; generic `401` on failure |
+| `GET /api/auth/me` | Auth | 2 (Done) | Returns authenticated user's public profile |
+| `GET /api/matches` | Public | 2 (Done) | Lists matches from DB (`demo` first; `[]` when empty) |
 | `GET /api/matches/:id/balls?since=<seq>` | Public | 3 | Balls with `seq > since`, ascending |
 | `POST /api/matches/:id/simulate` | Admin | 3 | Admin-only manual simulation trigger |
 | `WS /ws?matchId=<id>&since=<seq>` | Public (read) / Auth (chat) | 4 | Native WebSocket ball fan-out + replay |
@@ -216,6 +217,16 @@ Business logic lives inside `apps/<app>/services/` modules rather than DRF views
 | `GET /api/matches/:id/leaderboard` | Public | 5 | Persisted prediction leaderboard |
 | `POST /api/matches/:id/chat` | Auth | 6 | Rate-limited (5/10s) + AI-moderated chat (`422` if abusive) |
 | `POST /api/matches/:id/ask` | Public | 7 | Grounded Gemini Q&A backed strictly by DB queries |
+
+### Authentication & RBAC Flow (Phase 2)
+- **Signup & Login:** `SignupView` and `LoginView` disable DRF auth classes so stale `Authorization` headers never block login/registration. Emails are trimmed and lowercased.
+- **Role Enforcement:** Public signup omits `role`, `is_staff`, and `is_superuser` from `SignupSerializer` and hard-sets `role=User.Role.FAN` in `services.register_fan()`.
+- **Reusable Permissions (`apps/core/permissions.py`):**
+  - `IsAuthenticatedUser`: requires authenticated, active DB user.
+  - `IsAdminRole`: checks `request.user.role == User.Role.ADMIN` directly on the DB user loaded by SimpleJWT (forged JWT claims or client headers are never trusted).
+  - `IsFanOrAdmin`: requires authenticated active `FAN` or `ADMIN`.
+- **Anti-Enumeration & Timing:** Unknown emails run a dummy password check and return the exact same `401 "Invalid email or password."` error as wrong passwords.
+- **Admin Bootstrap:** CLI management command `bootstrap_admin` verifies `ADMIN_BOOTSTRAP_SECRET` (`>= 16` chars) with `hmac.compare_digest()` and refuses to run if any `ADMIN` already exists. No HTTP admin signup endpoint exists.
 
 ---
 
