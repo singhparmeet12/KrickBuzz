@@ -80,16 +80,50 @@ cd backend
 - `GET /api/auth/me` (Protected — requires `Authorization: Bearer <token>`)
   Response (`200`): `{ "user": { "id", "name", "email", "role" } }`
 
-### Matches
-- `GET /api/matches` (Public) — returns JSON array of matches from the database (`demo` ordered first, `[]` when empty), including `id`, `name`, `status`, `battingTeam`, `bowlingTeam`, `currentInnings`, `totalRuns`, `totalWickets`, `oversDisplay`, `runRate`, `requiredRunRate`, `targetRuns`, `oversLimit`, `lastSeq`.
+### Matches & Simulation (Phase 3)
+- `GET /api/matches` (Public) — returns JSON array of matches from the database (`demo` ordered first, `[]` when empty), including `id`, `name`, `status`, `battingTeam`, `bowlingTeam`, `currentInnings`, `totalRuns`, `totalWickets`, `oversDisplay`, `runRate`, `requiredRunRate`, `targetRuns`, `oversLimit`, `lastSeq`, `resultSummary`.
+- `GET /api/matches/:id/balls?since=<seq>` (Public) — returns `{ "balls": [...] }` containing every persisted delivery with `seq > since` ordered ascending (`404` unknown match, `400` invalid `since`). Optional `?limit=<1..1000>`.
+- `POST /api/matches/:id/simulate` (Admin Bearer JWT only — `401` anonymous, `403` `FAN`, `409` non-`LIVE` match) — generates and persists one delivery using the same atomic engine as the background worker, ignoring any client-supplied scoring fields.
 
-## Seed Demo Match & Bootstrap Admin
+### Predictions & Leaderboard (Phase 5)
+- `POST /api/matches/:id/predictions` (Auth Bearer JWT — `FAN` or `ADMIN`; `401` anonymous, `400` invalid input, `404` unknown match, `409` duplicate / over locked / match completed)
+  ```json
+  { "innings": 1, "over": 5, "bucket": "6-10" }
+  ```
+  Buckets: `0-5`, `6-10`, `11+`. Server locks predictions once any delivery (legal or illegal) exists for that over. Scoring: exact = `10`, adjacent = `3`, non-adjacent = `0`.
+- `GET /api/matches/:id/leaderboard` (Public) — returns `{ "matchId": "demo", "rankings": [...] }` aggregated strictly from persisted `SCORED` predictions (`rank`, `userId`, `name`, `totalPoints`, `correctPredictions`, `totalPredictions`, `accuracy`). Never exposes emails or private user data.
+- **WebSocket leaderboard update:** Broadcast on the existing `/ws` endpoint when an over completes and predictions are scored (`{ "type": "leaderboard", "matchId": "demo", "innings": 1, "over": 1, "actualRuns": 9, "actualBucket": "6-10", "rankings": [...] }`).
+
+### Realtime WebSocket (Phase 4)
+- `WS /ws?matchId=demo&since=0` (Public, read-only; production `wss://<domain>/ws?matchId=demo&since=0`)
+  - Validates `matchId` (closes `4400` invalid, `4404` unknown) and `since` (default `0`, closes `4400` invalid/negative).
+  - Replays all persisted deliveries with `seq > since` in bounded ascending batches, then atomically reconciles buffered live events with zero gaps or duplicates.
+  - Message format (`type: "ball"`): flat contract fields (`seq`, `matchId`, `innings`, `over`, `ballNumber`, `batterRuns`, `extraRuns`, `totalRuns`, `extraType`, `isLegal`, `isWicket`, `dismissalType`, `striker`, `nonStriker`, `bowler`, `createdAt`) plus nested `ball` and `match` scoreboard snapshot.
+
+## Seed Demo Match, Simulator Worker & Bootstrap Admin
 
 ```powershell
 cd backend
 
 # Idempotently seed the featured 'demo' match (safe to re-run)
 .\.venv\Scripts\python.exe manage.py seed_demo_match
+
+# Start Daphne ASGI server (serves HTTP + native WebSockets)
+.\.venv\Scripts\daphne.exe -b 0.0.0.0 -p 8000 config.asgi:application
+
+# Run the continuous ball simulator independently of browser traffic
+# (uses Redis leader lock + channels_redis broadcast when REDIS_URL is set)
+.\.venv\Scripts\python.exe manage.py run_demo_simulator --match-id demo --interval 2.5
+
+# Optional always-on loop mode for 24/7 public demo deployment
+.\.venv\Scripts\python.exe manage.py run_demo_simulator --match-id demo --interval 2.5 --loop
+
+# Run the 50-client native WebSocket load test against a live ASGI server + Redis
+.\.venv\Scripts\python.exe scripts\ws_load_test.py --url ws://localhost:8000/ws --match-id demo --clients 50 --since 0 --duration 15
+
+# Optional live Redis Channels integration test
+$env:TEST_REDIS_URL = "redis://localhost:6379/0"
+.\.venv\Scripts\python.exe manage.py test apps.matches.tests_ws.RedisIntegrationWebSocketTests
 
 # Securely bootstrap the single initial ADMIN account (requires ADMIN_BOOTSTRAP_SECRET >= 16 chars)
 $env:ADMIN_BOOTSTRAP_SECRET = "replace-with-strong-random-secret"
@@ -113,9 +147,9 @@ cd backend
 
 - [x] **Phase 1:** Repository setup, architecture, Django project, models, migrations, `/api/health`
 - [x] **Phase 2:** REST API authentication (signup/login/me/JWT), RBAC, admin bootstrap, demo seed, `GET /api/matches`
-- [ ] **Phase 3:** Ball simulator (`demo`), atomic sequence generator, scoreboard, `GET /api/matches/:id/balls`
-- [ ] **Phase 4:** Native WebSocket `/ws?matchId=<id>&since=<seq>` fan-out & race-free replay
-- [ ] **Phase 5:** Over predictions, locking, idempotent scoring & leaderboard
+- [x] **Phase 3:** Cricket scoring engine, atomic `seq` generator, scoreboard, `run_demo_simulator` worker (Redis lock), `GET /api/matches/:id/balls`, admin `POST /api/matches/:id/simulate`
+- [x] **Phase 4:** Native Django Channels WebSocket `/ws?matchId=<id>&since=<seq>`, race-free replay/buffer reconciliation, post-commit broadcast, 50-client load script
+- [x] **Phase 5:** Over predictions, authoritative Match-locked over locking, idempotent scoring (10/3/0), public leaderboard API, WS leaderboard broadcast
 - [ ] **Phase 6:** Fan chat, rate limiting (5/10s) & Gemini moderation (`422` block)
 - [ ] **Phase 7:** Async Gemini ball commentary & grounded Ask the Match
 - [ ] **Phase 8:** Premium dark mobile-first Next.js frontend

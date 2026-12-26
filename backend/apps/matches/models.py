@@ -1,3 +1,4 @@
+from decimal import Decimal, ROUND_HALF_UP
 import uuid
 
 from django.db import models
@@ -43,6 +44,7 @@ class Match(models.Model):
     current_striker = models.CharField(max_length=80, blank=True, default="")
     current_non_striker = models.CharField(max_length=80, blank=True, default="")
     current_bowler = models.CharField(max_length=80, blank=True, default="")
+    result_summary = models.CharField(max_length=160, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -76,23 +78,37 @@ class Match(models.Model):
 
     @property
     def run_rate(self) -> float:
-        """Runs scored per legal over."""
+        """Runs scored per legal over using Decimal precision."""
         if self.legal_balls == 0:
             return 0.0
-        return round((self.total_runs * 6) / self.legal_balls, 2)
+        rate = (Decimal(self.total_runs) * Decimal(6)) / Decimal(self.legal_balls)
+        return float(rate.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    @property
+    def remaining_balls(self) -> int:
+        """Legal deliveries remaining in the current innings."""
+        return max((self.overs_limit * 6) - self.legal_balls, 0)
+
+    @property
+    def runs_remaining(self) -> int | None:
+        """Runs required to win during a 2nd-innings chase, or None otherwise."""
+        if self.current_innings != 2 or self.target_runs is None:
+            return None
+        return max(self.target_runs - self.total_runs, 0)
 
     @property
     def required_run_rate(self) -> float | None:
-        """Required run rate during a 2nd-innings chase, or None otherwise."""
+        """Required run rate during a 2nd-innings chase using Decimal precision."""
         if self.current_innings != 2 or self.target_runs is None:
             return None
-        remaining_runs = max(self.target_runs - self.total_runs, 0)
-        remaining_balls = (self.overs_limit * 6) - self.legal_balls
-        if remaining_runs == 0:
+        rem_runs = self.runs_remaining
+        rem_balls = self.remaining_balls
+        if rem_runs == 0:
             return 0.0
-        if remaining_balls <= 0:
+        if rem_balls <= 0:
             return None
-        return round((remaining_runs * 6) / remaining_balls, 2)
+        rate = (Decimal(rem_runs) * Decimal(6)) / Decimal(rem_balls)
+        return float(rate.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 class Ball(models.Model):

@@ -210,11 +210,11 @@ Business logic lives inside `apps/<app>/services/` modules rather than DRF views
 | `POST /api/auth/login` | Public | 2 (Done) | Returns JWT `token` + `user`; generic `401` on failure |
 | `GET /api/auth/me` | Auth | 2 (Done) | Returns authenticated user's public profile |
 | `GET /api/matches` | Public | 2 (Done) | Lists matches from DB (`demo` first; `[]` when empty) |
-| `GET /api/matches/:id/balls?since=<seq>` | Public | 3 | Balls with `seq > since`, ascending |
-| `POST /api/matches/:id/simulate` | Admin | 3 | Admin-only manual simulation trigger |
-| `WS /ws?matchId=<id>&since=<seq>` | Public (read) / Auth (chat) | 4 | Native WebSocket ball fan-out + replay |
-| `POST /api/matches/:id/predictions` | Auth | 5 | Submit locked-safe over bucket prediction |
-| `GET /api/matches/:id/leaderboard` | Public | 5 | Persisted prediction leaderboard |
+| `GET /api/matches/:id/balls?since=<seq>` | Public | 3 (Done) | Balls with `seq > since`, ascending; optional `limit` |
+| `POST /api/matches/:id/simulate` | Admin | 3 (Done) | Admin-only manual single-ball simulation |
+| `WS /ws?matchId=<id>&since=<seq>` | Public (read-only) | 4 (Done) | Native WebSocket ball fan-out + race-free DB replay |
+| `POST /api/matches/:id/predictions` | Auth | 5 (Done) | Submit Match-locked over bucket prediction (`409` if locked/dup) |
+| `GET /api/matches/:id/leaderboard` | Public | 5 (Done) | Persisted `SCORED` prediction rankings (no private data) |
 | `POST /api/matches/:id/chat` | Auth | 6 | Rate-limited (5/10s) + AI-moderated chat (`422` if abusive) |
 | `POST /api/matches/:id/ask` | Public | 7 | Grounded Gemini Q&A backed strictly by DB queries |
 
@@ -230,7 +230,21 @@ Business logic lives inside `apps/<app>/services/` modules rather than DRF views
 
 ---
 
-## 6. Sequence Generation & WebSocket Reconnection Algorithm (Phases 3–4)
+## 6. Sequence Generation, Simulator Engine & WebSocket Replay (Phases 3–4)
+
+### Cricket Engine Separation (`apps/matches/services/`)
+- `lineups.py`: Team batting orders (11 batters) and 5-bowler rotations.
+- `delivery_generator.py`: Weighted T20 outcome generator (`DeliverySpec`), injectable `random.Random` for deterministic tests.
+- `cricket_rules.py`: Pure validator/rules engine (`apply_delivery_rules`) covering dots, singles, doubles, triples, fours, sixes, wides, no-balls, byes, leg byes, 5 dismissal types, strike rotation, over endings, bowler changes, and innings end checks.
+- `scoreboard.py`: `Decimal`-precision run rate & required run rate, integer `divmod` overs notation, plus `recompute_innings_totals` consistency auditor.
+- `match_service.py`: Atomic `record_delivery()` transaction, `transition_to_second_innings()`, `reset_demo_match_for_new_loop()` (preserves monotonic `last_seq`), and `DeliveryEvent` contract (`to_ws_message()`) invoked strictly via `transaction.on_commit()`.
+- `leader_lock.py`: `RedisLeaderLock` (`SET NX EX` + atomic Lua renew/release scripts). `LocalDevNoOpLock` is permitted only when `DJANGO_DEBUG=true` and `REDIS_URL` is unset.
+
+### Known Cricket Rule Simplifications (Phase 3)
+- On wickets (including run-outs), the striker is replaced by the next batter in the order (non-striker run-out selection is simplified).
+- Free-hit deliveries after no-balls are not tracked.
+- Overthrows, retired hurt, and dead-ball/penalty-run edge cases are out of scope.
+- Individual batter/bowler career or innings cards are not stored in separate tables yet (derived from `Ball` history in Phase 7 Ask the Match / UI).
 
 ### Strictly Increasing Sequence Numbers
 Every delivery is persisted inside a single PostgreSQL transaction using `SELECT ... FOR UPDATE` on the `Match` row:
@@ -238,7 +252,16 @@ Every delivery is persisted inside a single PostgreSQL transaction using `SELECT
 2. Increment `match.last_seq += 1` and assign `ball.seq = match.last_seq`.
 3. Compute `over_number`, `ball_number`, legal-ball updates, extras, wickets, and run totals.
 4. Persist `Ball` and updated `Match` atomically.
-5. Only **after commit** (`transaction.on_commit`), broadcast `{"type": "ball", "seq": ball.seq, ...}` to the Redis channel layer group `match_<id>`.
+5. Only **after commit** (`transaction.on_commit`), fire `on_persisted(event)` (Phase 4 attaches Django Channels broadcast to Redis group `match_<id>`).
+
+> **PostgreSQL vs SQLite:** SQLite does not enforce row-level `SELECT ... FOR UPDATE` concurrency semantics. The threaded collision test (`test_postgresql_concurrent_sequence_allocation_has_no_collisions`) is gated with `@skipUnless(connection.vendor == "postgresql")` and must be executed against PostgreSQL/Neon to verify multi-writer locking.
+
+### Always-On Simulator & Daphne ASGI Operations
+- **Web/WS Server:** `daphne -b 0.0.0.0 -p $PORT config.asgi:application` serves both DRF HTTP routes and native `/ws` WebSocket connections.
+- **Background Worker:** `python manage.py run_demo_simulator --match-id demo --interval 2.5 --loop` runs as a dedicated always-on worker connected to the same `DATABASE_URL` and `REDIS_URL`. Redis leader locking guarantees only one active simulator writes to `demo` even during rolling deploys.
+- **Channels Publisher (`apps/matches/realtime.py`):** Invoked exclusively inside `transaction.on_commit(...)` via `on_persisted` so rolled-back deliveries are never published and Redis failures are logged without aborting persistence.
+- **Race-Free Consumer (`apps/matches/consumers.py`):** Sets `_replaying = True` before calling `group_add`, streams persisted rows with `seq > since` in bounded batches (`REPLAY_BATCH_SIZE = 200`), drains buffered live events sorted by `seq` while deduplicating `<= _last_sent_seq`, and flips `_replaying = False` synchronously with no intervening `await`.
+- **Production Verification Requirements:** Local automated tests run on `InMemoryChannelLayer` + SQLite; live Redis (`channels_redis`), PostgreSQL row locking, and 50-client Daphne load testing (`backend/scripts/ws_load_test.py`) must be executed against running PostgreSQL and Redis instances.
 
 ### Race-Free Replay Algorithm (`since=N`)
 1. Client connects to `/ws?matchId=demo&since=N`.
@@ -249,13 +272,25 @@ Every delivery is persisted inside a single PostgreSQL transaction using `SELECT
 
 ---
 
-## 7. Prediction Scoring Rules (Phase 5)
-Buckets: `0-5`, `6-10`, `11+` (ordered indices `0, 1, 2`).
+## 7. Prediction Locking, Scoring & Idempotency (Phase 5)
+Buckets: `0-5`, `6-10`, `11+` (ordered indices `0, 1, 2`), evaluated against total runs scored in the complete over **including all extras**.
 - Exact match (`|pred_idx - actual_idx| == 0`): **10 points**
 - Adjacent bucket (`|pred_idx - actual_idx| == 1`): **3 points**
 - Non-adjacent (`|pred_idx - actual_idx| == 2`): **0 points**
 
-Scoring executes inside a transaction selecting only `status != 'SCORED'` rows with `select_for_update()`, guaranteeing idempotency (never scored twice).
+### Authoritative Locking & Race Safety
+- `submit_prediction()` locks the `Match` row (`select_for_update()`) inside `transaction.atomic()` — the same row lock acquired by `record_delivery()`.
+- An over is considered started (and locked) once **any** `Ball` row (legal or illegal, e.g., a wide) exists for `(match_id, innings, over_number)`.
+- Database constraint `uniq_prediction_user_match_innings_over` prevents duplicates under concurrency (mapped to HTTP `409`).
+- When the first delivery of an over commits, `PENDING` predictions transition to `LOCKED`.
+
+### Idempotent Scoring & Audit Trail
+- An over completes only when **6 legal deliveries** (`is_legal=True`) exist for `(match_id, innings, over_number)`.
+- `score_completed_over()` locks `Match` and selects only `Prediction` rows with `status != 'SCORED'` using `select_for_update()`. It persists `points`, `actual_runs`, `actual_bucket`, `status='SCORED'`, and `scored_at` atomically.
+- Repeated calls, retries, or concurrent workers see zero unscored rows and return `None` — points can never be awarded twice.
+- Post-commit, `publish_leaderboard_event()` broadcasts `{ "type": "leaderboard", "matchId": ..., "rankings": [...] }` over the existing `/ws` channel group; Redis failures are caught/logged and never roll back scoring.
+
+> **PostgreSQL Verification Status:** Concurrent prediction submission and concurrent idempotent scoring tests (`test_postgresql_concurrent_prediction_and_scoring`) are gated with `@skipUnless(connection.vendor == "postgresql")` and must be verified against PostgreSQL/Neon.
 
 ---
 

@@ -42,6 +42,13 @@ class Prediction(models.Model):
     over_number = models.PositiveSmallIntegerField()
     bucket = models.CharField(max_length=8, choices=Bucket.choices)
     points = models.PositiveSmallIntegerField(null=True, blank=True)
+    actual_runs = models.PositiveSmallIntegerField(null=True, blank=True)
+    actual_bucket = models.CharField(
+        max_length=8,
+        choices=Bucket.choices,
+        null=True,
+        blank=True,
+    )
     status = models.CharField(
         max_length=16,
         choices=Status.choices,

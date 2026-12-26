@@ -3,6 +3,8 @@ URL configuration for Krikbuzz Live backend.
 
 Phase 1 wired Django admin and /api/health.
 Phase 2 adds /api/auth/* and /api/matches.
+Phase 3 adds /api/matches/:id/balls and /api/matches/:id/simulate.
+Phase 5 adds /api/matches/:id/predictions and /api/matches/:id/leaderboard.
 """
 
 from django.contrib import admin
@@ -13,4 +15,5 @@ urlpatterns = [
     path("api/", include("apps.core.urls")),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/", include("apps.matches.urls")),
+    path("api/", include("apps.predictions.urls")),
 ]

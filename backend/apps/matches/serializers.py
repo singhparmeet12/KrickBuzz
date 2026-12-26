@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import Match
+from .models import Ball, Match
 
 
 class MatchSummarySerializer(serializers.ModelSerializer):
@@ -23,6 +23,7 @@ class MatchSummarySerializer(serializers.ModelSerializer):
     targetRuns = serializers.IntegerField(source="target_runs", read_only=True, allow_null=True)
     oversLimit = serializers.IntegerField(source="overs_limit", read_only=True)
     lastSeq = serializers.IntegerField(source="last_seq", read_only=True)
+    resultSummary = serializers.CharField(source="result_summary", read_only=True)
 
     class Meta:
         model = Match
@@ -41,5 +42,43 @@ class MatchSummarySerializer(serializers.ModelSerializer):
             "targetRuns",
             "oversLimit",
             "lastSeq",
+            "resultSummary",
+        )
+        read_only_fields = fields
+
+
+class BallSerializer(serializers.ModelSerializer):
+    """Serializes persisted Ball records for GET /api/matches/:id/balls."""
+
+    overNumber = serializers.IntegerField(source="over_number", read_only=True)
+    ballNumber = serializers.IntegerField(source="ball_number", read_only=True)
+    batterRuns = serializers.IntegerField(source="batter_runs", read_only=True)
+    extraRuns = serializers.IntegerField(source="extra_runs", read_only=True)
+    totalRuns = serializers.IntegerField(source="total_runs", read_only=True)
+    extraType = serializers.CharField(source="extra_type", read_only=True, allow_null=True)
+    isLegal = serializers.BooleanField(source="is_legal", read_only=True)
+    isWicket = serializers.BooleanField(source="is_wicket", read_only=True)
+    dismissalType = serializers.CharField(source="dismissal_type", read_only=True, allow_null=True)
+    nonStriker = serializers.CharField(source="non_striker", read_only=True)
+    createdAt = serializers.DateTimeField(source="created_at", read_only=True)
+
+    class Meta:
+        model = Ball
+        fields = (
+            "seq",
+            "innings",
+            "overNumber",
+            "ballNumber",
+            "batterRuns",
+            "extraRuns",
+            "totalRuns",
+            "extraType",
+            "isLegal",
+            "isWicket",
+            "dismissalType",
+            "striker",
+            "nonStriker",
+            "bowler",
+            "createdAt",
         )
         read_only_fields = fields
