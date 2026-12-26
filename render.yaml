@@ -54,6 +54,10 @@ services:
         value: "1.0"
       - key: COMMENTARY_ALLOW_FALLBACK
         value: "true"
+      - key: COMMENTARY_MIN_INTERVAL_SECONDS
+        value: "300"
+      - key: COMMENTARY_RATE_LIMIT_COOLDOWN_SECONDS
+        value: "30"
       - key: SIMULATOR_MATCH_ID
         value: "demo"
       - key: SIMULATOR_INTERVAL_SECONDS

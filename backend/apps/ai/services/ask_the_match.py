@@ -249,7 +249,7 @@ def ask_the_match(
     except Exception as exc:
         status_code = getattr(exc, "code", None)
         reason = getattr(exc, "message", "") or ""
-        if "AIza" in str(reason):
+        if "AIza" in str(reason) or "AQ." in str(reason):
             reason = "redacted"
         logger.error(
             "Ask the Match Gemini request failed | error=%s status=%s detail=%s",

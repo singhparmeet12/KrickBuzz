@@ -186,6 +186,14 @@ def _classify_gemini_error(exc: Exception) -> tuple[bool, bool, str]:
     return is_rate_limited, is_non_retryable, type(exc).__name__[:255]
 
 
+def _parse_rate_limit_cooldown_seconds(exc: Exception, default_cooldown: float) -> float:
+    """Use a longer cooldown when Google reports a daily free-tier quota limit."""
+    combined = f"{getattr(exc, 'message', '') or ''} {exc}".lower()
+    if "per day" in combined or "perday" in combined:
+        return max(default_cooldown, 3600.0)
+    return default_cooldown
+
+
 def process_commentary_job(
     ball_id,
     *,
@@ -247,7 +255,7 @@ def process_commentary_job(
             # Store only safe error summary (never API keys or prompts).
             status_code = getattr(exc, "code", None)
             reason = getattr(exc, "message", "") or ""
-            if "AIza" in str(reason):
+            if "AIza" in str(reason) or "AQ." in str(reason):
                 reason = "redacted"
             error_note = error_name
             fast_fallback = is_rate_limited or is_non_retryable
@@ -261,7 +269,7 @@ def process_commentary_job(
                 str(reason)[:160],
             )
             if is_rate_limited and on_rate_limit is not None:
-                on_rate_limit()
+                on_rate_limit(exc)
 
     # Step 3: Persist outcome atomically with row lock + double-check duplicate protection.
     should_broadcast = False
@@ -363,12 +371,17 @@ def process_pending_commentary_batch(
                 skip_ai = True
                 skip_reason = "Paced"
 
-        def _mark_rate_limited():
+        def _mark_rate_limited(exc=None):
             if state is not None and rate_limit_cooldown_seconds > 0:
-                state["cooldown_until"] = time.monotonic() + rate_limit_cooldown_seconds
+                cooldown = (
+                    _parse_rate_limit_cooldown_seconds(exc, rate_limit_cooldown_seconds)
+                    if exc is not None
+                    else rate_limit_cooldown_seconds
+                )
+                state["cooldown_until"] = time.monotonic() + cooldown
                 logger.warning(
                     "Entering commentary Gemini cooldown for %.1fs due to rate limit.",
-                    rate_limit_cooldown_seconds,
+                    cooldown,
                 )
 
         if state is not None and not skip_ai:
