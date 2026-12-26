@@ -217,7 +217,7 @@ Business logic lives inside `apps/<app>/services/` modules rather than DRF views
 | `GET /api/matches/:id/leaderboard` | Public | 5 (Done) | Persisted `SCORED` prediction rankings (no private data) |
 | `GET /api/matches/:id/chat` | Public | 6 (Done) | Bounded accepted chat history (`limit` default 50, max 100) |
 | `POST /api/matches/:id/chat` | Auth | 6 (Done) | Atomic Redis rate-limit (5/10s) + fail-closed Gemini moderation (`422`/`503`) |
-| `POST /api/matches/:id/ask` | Public | 7 | Grounded Gemini Q&A backed strictly by DB queries |
+| `POST /api/matches/:id/ask` | Public | 7 (Done) | Grounded Gemini Q&A backed strictly by DB queries (`503` fail-closed) |
 
 ### Authentication & RBAC Flow (Phase 2)
 - **Signup & Login:** `SignupView` and `LoginView` disable DRF auth classes so stale `Authorization` headers never block login/registration. Emails are trimmed and lowercased.
@@ -299,6 +299,11 @@ Buckets: `0-5`, `6-10`, `11+` (ordered indices `0, 1, 2`), evaluated against tot
 - **Rate Limiter (`apps/chat/services/rate_limit.py`):** Redis Sorted Set (`ZSET`) sliding window driven by an atomic Lua script (`5` messages / `10s` per authenticated `user_id`). Reserves a unique member token before moderation; releases it on `422` (blocked), `503` (outage), or DB failure so failed attempts do not consume accepted-message quota. When `DJANGO_DEBUG=false`, missing/unreachable Redis fails closed with `503` (in-memory fallback is `DEBUG=true` only).
 - **Gemini Moderation (`apps/ai/services/moderation.py`):** Uses official `google-genai` SDK with `types.HttpOptions(timeout=GEMINI_TIMEOUT_MS)` and Pydantic-validated JSON schema (`decision`: `allowed|blocked`, `reason_category`). Allows harmless cricket banter while blocking hate speech, harassment, threats, sexual harassment, severe abuse, and spam. Missing key, timeout, API errors, or malformed JSON fail closed with HTTP `503`. Blocked messages return HTTP `422` and are never persisted or broadcast.
 - **Realtime Broadcast:** Post-commit `transaction.on_commit()` publishes `{ "type": "chat", "matchId": ..., "message": { "id", "displayName", "text", "createdAt" } }` to the existing `/ws` match group via `MatchConsumer.chat_event`. Redis publish failures are logged without rolling back persisted messages.
+
+### Async Ball Commentary & Grounded Ask the Match (Phase 7)
+- **Non-blocking Commentary Queue (`apps/ai/services/commentary.py`):** `publish_delivery_event` only inserts a `PENDING` `AICommentary` row (`OneToOneField` to `Ball`) after commit — zero Gemini calls occur in `record_delivery()`. A separate worker (`python manage.py run_commentary_worker`) claims pending rows, calls Gemini outside any DB lock (`GEMINI_TIMEOUT_MS`), retries up to `COMMENTARY_MAX_RETRIES` (default `3`), and atomically saves either `GENERATED` (AI) or `FALLBACK` (`model_name='deterministic-fallback'`) before broadcasting `{ "type": "commentary", "matchId", "seq", "text", "createdAt", "source" }` on `/ws`. Failed/pending rows are never broadcast.
+- **Ask the Match Grounding (`apps/ai/services/ask_the_match.py`):** Deterministically calculates `scoreboard`, `topScorer`, `topWicketTaker` (excluding run-outs), `totalFours`, `totalSixes`, `totalBoundaries`, `lastFiveOvers`, and `recentDeliveries` in Python from persisted `Match`/`Ball` rows. Sends ONLY that JSON to Gemini (`temperature=0.0`) with strict instructions to refuse unavailable stats (toss, weather, pitch, career records). Missing API key, timeouts, provider outages, or empty responses fail closed with HTTP `503`.
+- **Known Limitations:** Commentary uses a durable PostgreSQL polling queue (zero extra infra beyond Postgres); high-volume deployments can swap the queue transport to Redis Streams/Celery without changing `process_commentary_job()`.
 
 ## 8. AI Grounding & Security Strategy (Phases 6–7)
 - **Commentary**: Asynchronous job per persisted ball, never blocking broadcast. Fallback commentary is explicitly stored with `status="FALLBACK"` and `model_name="deterministic-fallback"`.

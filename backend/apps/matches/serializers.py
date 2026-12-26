@@ -61,6 +61,7 @@ class BallSerializer(serializers.ModelSerializer):
     dismissalType = serializers.CharField(source="dismissal_type", read_only=True, allow_null=True)
     nonStriker = serializers.CharField(source="non_striker", read_only=True)
     createdAt = serializers.DateTimeField(source="created_at", read_only=True)
+    commentary = serializers.SerializerMethodField()
 
     class Meta:
         model = Ball
@@ -80,5 +81,17 @@ class BallSerializer(serializers.ModelSerializer):
             "nonStriker",
             "bowler",
             "createdAt",
+            "commentary",
         )
         read_only_fields = fields
+
+    def get_commentary(self, obj: Ball):
+        comm = getattr(obj, "commentary", None)
+        if comm is None or comm.status not in ("GENERATED", "FALLBACK"):
+            return None
+        return {
+            "text": comm.text,
+            "source": "ai" if comm.status == "GENERATED" else "fallback",
+            "status": comm.status,
+            "createdAt": comm.updated_at.isoformat(),
+        }

@@ -85,6 +85,18 @@ cd backend
 - `GET /api/matches/:id/balls?since=<seq>` (Public) — returns `{ "balls": [...] }` containing every persisted delivery with `seq > since` ordered ascending (`404` unknown match, `400` invalid `since`). Optional `?limit=<1..1000>`.
 - `POST /api/matches/:id/simulate` (Admin Bearer JWT only — `401` anonymous, `403` `FAN`, `409` non-`LIVE` match) — generates and persists one delivery using the same atomic engine as the background worker, ignoring any client-supplied scoring fields.
 
+### AI Commentary & Ask the Match (Phase 7)
+- **Async Commentary Worker:** `record_delivery()` never calls Gemini inline. Each committed ball enqueues a `PENDING` `AICommentary` record (1-to-1 with `Ball`), processed separately by:
+  ```powershell
+  cd backend
+  .\.venv\Scripts\python.exe manage.py run_commentary_worker
+  # Or process one batch and exit:
+  .\.venv\Scripts\python.exe manage.py run_commentary_worker --once --batch-size 20
+  ```
+  Retries transient failures up to `COMMENTARY_MAX_RETRIES` (default `3`). When retries exhaust and `COMMENTARY_ALLOW_FALLBACK=true`, a factual template is stored with `status="FALLBACK"` and `model_name="deterministic-fallback"` (never misrepresented as AI).
+- **Commentary WebSocket Event:** Published on `/ws?matchId=<id>` only after persistence as `{ "type": "commentary", "matchId": "demo", "seq": 105, "text": "...", "createdAt": "...", "source": "ai" | "fallback" }`. Pending/failed rows are never broadcast.
+- `POST /api/matches/:id/ask` (Public) — accepts `{ "question": "..." }` (max `300` chars; ignores any client-supplied score/context). Builds deterministic match context from PostgreSQL (`scoreboard`, `topScorer`, `topWicketTaker`, `totalFours`, `totalSixes`, `lastFiveOvers`, `recentDeliveries`) and passes only that JSON to Gemini. Returns `200 {"answer": "..."}`, `400` invalid question, `404` unknown match, or controlled `503` if Gemini is unavailable.
+
 ### Fan Chat & Gemini Moderation (Phase 6)
 - `GET /api/matches/:id/chat?limit=50` (Public) — returns `{ "matchId": "demo", "messages": [...] }` containing the newest accepted messages (default `50`, max `100`) ordered chronologically (`id`, `matchId`, `displayName`, `text`, `moderationStatus`, `createdAt`). No private user data exposed.
 - `POST /api/matches/:id/chat` (Auth Bearer JWT — `FAN` or `ADMIN`)
@@ -161,7 +173,7 @@ cd backend
 - [x] **Phase 4:** Native Django Channels WebSocket `/ws?matchId=<id>&since=<seq>`, race-free replay/buffer reconciliation, post-commit broadcast, 50-client load script
 - [x] **Phase 5:** Over predictions, authoritative Match-locked over locking, idempotent scoring (10/3/0), public leaderboard API, WS leaderboard broadcast
 - [x] **Phase 6:** Fan chat API, atomic Redis Lua rate limiting (5/10s), fail-closed Gemini moderation (`422` / `503`), WS `chat` broadcast
-- [ ] **Phase 7:** Async Gemini ball commentary & grounded Ask the Match
+- [x] **Phase 7:** Async PostgreSQL-queued Gemini ball commentary worker, WS `commentary` event, DB-grounded `POST /api/matches/:id/ask`
 - [ ] **Phase 8:** Premium dark mobile-first Next.js frontend
 - [ ] **Phase 9:** Full automated test suite, 50-client WS load test & security review
 - [ ] **Phase 10:** Production deployment (Vercel + Render + Neon + Redis) & final docs

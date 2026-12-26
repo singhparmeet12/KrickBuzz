@@ -31,6 +31,80 @@ def match_group_name(match_id: str) -> str:
     return f"match_{match_id}"
 
 
+def publish_commentary_event(
+    match_id: str,
+    seq: int,
+    text: str,
+    created_at_iso: str,
+    *,
+    source: str = "ai",
+) -> bool:
+    """
+    Publish persisted GENERATED or FALLBACK ball commentary to the match group.
+
+    Returns True when sent, False otherwise. Never raises so Redis outages
+    cannot affect persisted commentary records.
+    """
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        logger.warning(
+            "Channel layer unavailable; skipped commentary broadcast for match=%s seq=%d",
+            match_id,
+            seq,
+        )
+        return False
+
+    payload = {
+        "type": "commentary",
+        "matchId": match_id,
+        "seq": seq,
+        "text": text,
+        "createdAt": created_at_iso,
+        "source": source,
+    }
+    try:
+        group = match_group_name(match_id)
+        async_to_sync(channel_layer.group_send)(
+            group,
+            {
+                "type": "commentary.event",
+                "payload": payload,
+            },
+        )
+        return True
+    except Exception:
+        logger.exception(
+            "Failed to publish commentary WS event for match=%s seq=%d.",
+            match_id,
+            seq,
+        )
+        return False
+
+
+def _enqueue_commentary_after_delivery(event: DeliveryEvent) -> None:
+    """
+    Enqueue a PENDING commentary job strictly after Ball commit.
+    Performs only a lightweight DB insert — never calls Gemini inline.
+    """
+    from apps.ai.services.commentary import enqueue_commentary_job
+    from apps.matches.models import Ball
+
+    try:
+        ball_id = (
+            Ball.objects.filter(match_id=event.match_id, seq=event.seq)
+            .values_list("id", flat=True)
+            .first()
+        )
+        if ball_id is not None:
+            enqueue_commentary_job(ball_id)
+    except Exception:
+        logger.exception(
+            "Failed to enqueue async commentary for match=%s seq=%d.",
+            event.match_id,
+            event.seq,
+        )
+
+
 def publish_chat_event(match_id: str, message_payload: dict) -> bool:
     """
     Publish an accepted, committed chat message to the match's Channels group.
@@ -193,5 +267,6 @@ def publish_delivery_event(event: DeliveryEvent) -> bool:
                 event.seq,
             )
 
+    _enqueue_commentary_after_delivery(event)
     _process_predictions_after_delivery(event)
     return sent

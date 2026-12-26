@@ -1,0 +1,293 @@
+"""
+Asynchronous Gemini ball-by-ball commentary service.
+
+Architecture:
+- `record_delivery()` NEVER calls Gemini synchronously.
+- After a Ball commits, `enqueue_commentary_job(ball_id)` idempotently inserts
+  a PENDING `AICommentary` row (OneToOneField guarantees <= 1 per ball).
+- The standalone worker (`manage.py run_commentary_worker`) claims pending
+  rows, calls Gemini outside the DB lock, retries transient failures up to
+  `COMMENTARY_MAX_RETRIES`, and broadcasts committed results over `/ws`.
+- If retries exhaust and fallback is enabled, a deterministic template is
+  stored with `status='FALLBACK'` and `model_name='deterministic-fallback'`
+  so fallback text is NEVER misrepresented as AI-generated.
+"""
+
+import json
+import logging
+
+from django.conf import settings
+from django.db import transaction
+from google import genai
+from google.genai import types
+
+from apps.matches.models import AICommentary, Ball
+
+logger = logging.getLogger(__name__)
+
+_COMMENTARY_SYSTEM_INSTRUCTION = (
+    "You are a concise, natural cricket broadcaster for Krikbuzz Live. "
+    "Write EXACTLY ONE short sentence (under 25 words) describing the single "
+    "supplied delivery.\n"
+    "STRICT RULES:\n"
+    "- Use ONLY the supplied JSON facts. Do NOT invent career stats, "
+    "milestones, fielding locations not given, weather, or crowd details.\n"
+    "- Do NOT exaggerate dot balls or singles; match energy to the outcome "
+    "(calm for dots/singles, crisp for extras, excited for fours/sixes/wickets).\n"
+    "- Vary phrasing naturally and avoid repetitive clichés.\n"
+    "- Return plain commentary text only (no quotes, no markdown, no prefixes)."
+)
+
+
+def _create_genai_client(api_key: str, timeout_ms: int):
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=timeout_ms),
+    )
+
+
+def _build_ball_context(ball: Ball) -> dict:
+    match = ball.match
+    return {
+        "battingTeam": match.batting_team,
+        "bowlingTeam": match.bowling_team,
+        "innings": ball.innings,
+        "overBall": f"{ball.over_number}.{ball.ball_number}",
+        "striker": ball.striker,
+        "nonStriker": ball.non_striker,
+        "bowler": ball.bowler,
+        "batterRuns": ball.batter_runs,
+        "extraRuns": ball.extra_runs,
+        "totalRuns": ball.total_runs,
+        "extraType": ball.extra_type,
+        "isLegal": ball.is_legal,
+        "isWicket": ball.is_wicket,
+        "dismissalType": ball.dismissal_type,
+        "scoreboard": {
+            "runs": match.total_runs,
+            "wickets": match.total_wickets,
+            "overs": match.overs_display,
+            "targetRuns": match.target_runs,
+        },
+    }
+
+
+def build_fallback_commentary(ball: Ball) -> str:
+    """Deterministic factual fallback commentary derived strictly from Ball fields."""
+    label = f"{ball.over_number}.{ball.ball_number}"
+    if ball.is_wicket:
+        dismissal = (ball.dismissal_type or "out").replace("_", " ").lower()
+        return f"Wicket on {label}! {ball.striker} is {dismissal}, bowler {ball.bowler} strikes."
+    if ball.extra_type == Ball.ExtraType.WIDE:
+        return f"Wide from {ball.bowler} on {label}, {ball.extra_runs} extra run(s) added."
+    if ball.extra_type == Ball.ExtraType.NO_BALL:
+        if ball.batter_runs > 0:
+            return f"No-ball from {ball.bowler} on {label}; {ball.striker} scores {ball.batter_runs} ({ball.total_runs} total)."
+        return f"No-ball from {ball.bowler} on {label}, {ball.extra_runs} extra run added."
+    if ball.extra_type == Ball.ExtraType.BYE:
+        return f"Bye on {label}: {ball.extra_runs} extra run(s) taken off {ball.bowler}."
+    if ball.extra_type == Ball.ExtraType.LEG_BYE:
+        return f"Leg bye on {label}: {ball.extra_runs} extra run(s) taken off {ball.bowler}."
+    if ball.batter_runs == 6:
+        return f"SIX on {label}! {ball.striker} clears the rope off {ball.bowler}."
+    if ball.batter_runs == 4:
+        return f"FOUR on {label}! {ball.striker} finds the boundary off {ball.bowler}."
+    if ball.batter_runs == 0:
+        return f"Dot ball on {label} from {ball.bowler} to {ball.striker}."
+    run_word = "run" if ball.batter_runs == 1 else "runs"
+    return f"{ball.striker} picks up {ball.batter_runs} {run_word} off {ball.bowler} on {label}."
+
+
+def _generate_with_gemini(context: dict, *, client=None) -> tuple[str, str]:
+    """Call Gemini to produce one short grounded commentary sentence."""
+    model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+    timeout_ms = int(getattr(settings, "GEMINI_TIMEOUT_MS", 5000))
+
+    if client is None:
+        api_key = getattr(settings, "GEMINI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured.")
+        client = _create_genai_client(api_key=api_key, timeout_ms=timeout_ms)
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=json.dumps(context, separators=(",", ":")),
+        config=types.GenerateContentConfig(
+            system_instruction=_COMMENTARY_SYSTEM_INSTRUCTION,
+            temperature=0.5,
+            max_output_tokens=80,
+        ),
+    )
+    text = (getattr(response, "text", None) or "").strip()
+    if not text:
+        raise RuntimeError("Gemini returned empty commentary text.")
+    return text.strip('"').strip(), model_name
+
+
+def enqueue_commentary_job(ball_id) -> AICommentary | None:
+    """
+    Idempotently enqueue a PENDING commentary job for a persisted Ball.
+
+    Performs a single DB get_or_create only — never calls Gemini or blocks
+    delivery broadcasting.
+    """
+    try:
+        commentary, _ = AICommentary.objects.get_or_create(
+            ball_id=ball_id,
+            defaults={"status": AICommentary.Status.PENDING},
+        )
+        return commentary
+    except Exception:
+        logger.exception("Failed to enqueue commentary job for ball_id=%s", ball_id)
+        return None
+
+
+def _broadcast_commentary(ball: Ball, commentary: AICommentary) -> None:
+    """Publish only GENERATED or FALLBACK persisted commentary to WebSocket."""
+    if commentary.status not in (
+        AICommentary.Status.GENERATED,
+        AICommentary.Status.FALLBACK,
+    ):
+        return
+    from apps.matches.realtime import publish_commentary_event
+
+    source = "ai" if commentary.status == AICommentary.Status.GENERATED else "fallback"
+    publish_commentary_event(
+        match_id=ball.match_id,
+        seq=ball.seq,
+        text=commentary.text,
+        created_at_iso=commentary.updated_at.isoformat(),
+        source=source,
+    )
+
+
+def process_commentary_job(
+    ball_id,
+    *,
+    client=None,
+    allow_fallback: bool | None = None,
+    max_retries: int | None = None,
+) -> AICommentary | None:
+    """
+    Process one commentary job safely with duplicate protection and bounded retries.
+
+    Never holds a database lock during the Gemini network call.
+    """
+    retries_cap = (
+        int(max_retries)
+        if max_retries is not None
+        else int(getattr(settings, "COMMENTARY_MAX_RETRIES", 3))
+    )
+    use_fallback = (
+        bool(allow_fallback)
+        if allow_fallback is not None
+        else bool(getattr(settings, "COMMENTARY_ALLOW_FALLBACK", True))
+    )
+
+    ball = Ball.objects.select_related("match").filter(pk=ball_id).first()
+    if ball is None:
+        return None
+
+    # Step 1: Ensure row exists and check terminal state without holding lock across network call.
+    commentary, _ = AICommentary.objects.get_or_create(
+        ball=ball,
+        defaults={"status": AICommentary.Status.PENDING},
+    )
+    if commentary.status in (AICommentary.Status.GENERATED, AICommentary.Status.FALLBACK):
+        return commentary
+    if commentary.status == AICommentary.Status.FAILED and commentary.retry_count >= retries_cap:
+        return commentary
+
+    context = _build_ball_context(ball)
+
+    # Step 2: Call Gemini outside any DB transaction/lock.
+    generated_text: str | None = None
+    model_name = ""
+    error_note = ""
+    try:
+        generated_text, model_name = _generate_with_gemini(context, client=client)
+    except Exception as exc:
+        # Store only safe error summary (never API keys or prompts).
+        error_note = f"{type(exc).__name__}"[:255]
+        logger.warning(
+            "Gemini commentary attempt failed | match=%s seq=%d error=%s",
+            ball.match_id,
+            ball.seq,
+            error_note,
+        )
+
+    # Step 3: Persist outcome atomically with row lock + double-check duplicate protection.
+    should_broadcast = False
+    with transaction.atomic():
+        locked = AICommentary.objects.select_for_update().get(pk=commentary.pk)
+        if locked.status in (AICommentary.Status.GENERATED, AICommentary.Status.FALLBACK):
+            return locked
+
+        if generated_text is not None:
+            locked.text = generated_text
+            locked.status = AICommentary.Status.GENERATED
+            locked.model_name = model_name
+            locked.error_message = ""
+            locked.save(update_fields=["text", "status", "model_name", "error_message", "updated_at"])
+            should_broadcast = True
+        else:
+            locked.retry_count += 1
+            locked.error_message = error_note
+            if locked.retry_count >= retries_cap:
+                if use_fallback:
+                    locked.text = build_fallback_commentary(ball)
+                    locked.status = AICommentary.Status.FALLBACK
+                    locked.model_name = "deterministic-fallback"
+                    should_broadcast = True
+                else:
+                    locked.status = AICommentary.Status.FAILED
+            else:
+                locked.status = AICommentary.Status.PENDING
+            locked.save(
+                update_fields=[
+                    "text",
+                    "status",
+                    "model_name",
+                    "error_message",
+                    "retry_count",
+                    "updated_at",
+                ]
+            )
+
+        if should_broadcast:
+            transaction.on_commit(lambda b=ball, c=locked: _broadcast_commentary(b, c))
+
+        return locked
+
+
+def process_pending_commentary_batch(
+    *,
+    limit: int = 10,
+    client=None,
+    allow_fallback: bool | None = None,
+    max_retries: int | None = None,
+) -> int:
+    """Process up to `limit` pending commentary jobs oldest-first."""
+    retries_cap = (
+        int(max_retries)
+        if max_retries is not None
+        else int(getattr(settings, "COMMENTARY_MAX_RETRIES", 3))
+    )
+    ball_ids = list(
+        AICommentary.objects.filter(
+            status=AICommentary.Status.PENDING,
+            retry_count__lt=retries_cap,
+        )
+        .order_by("created_at", "id")
+        .values_list("ball_id", flat=True)[:limit]
+    )
+    processed = 0
+    for ball_id in ball_ids:
+        process_commentary_job(
+            ball_id,
+            client=client,
+            allow_fallback=allow_fallback,
+            max_retries=retries_cap,
+        )
+        processed += 1
+    return processed

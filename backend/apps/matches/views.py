@@ -67,7 +67,11 @@ class MatchBallsView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        qs = Ball.objects.filter(match_id=match_id, seq__gt=since).order_by("seq")
+        qs = (
+            Ball.objects.select_related("commentary")
+            .filter(match_id=match_id, seq__gt=since)
+            .order_by("seq")
+        )
 
         raw_limit = request.query_params.get("limit")
         if raw_limit is not None:

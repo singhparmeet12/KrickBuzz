@@ -179,6 +179,13 @@ class MatchConsumer(AsyncJsonWebsocketConsumer):
             return
         await self.send_json(payload)
 
+    async def commentary_event(self, event):
+        """Channels handler for 'commentary.event' group broadcasts."""
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return
+        await self.send_json(payload)
+
     async def _backfill_gap(self, up_to_seq: int):
         """Send persisted deliveries in (_last_sent_seq, up_to_seq] in ascending order."""
         match_payload = None
