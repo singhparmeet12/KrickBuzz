@@ -63,7 +63,7 @@ class AskServiceUnavailableError(AskError):
 def _create_genai_client(api_key: str, timeout_ms: int):
     return genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=timeout_ms),
+        http_options=types.HttpOptions(timeout=timeout_ms, api_version="v1beta"),
     )
 
 
@@ -246,8 +246,17 @@ def ask_the_match(
                 max_output_tokens=260,
             ),
         )
-    except Exception:
-        logger.exception("Ask the Match Gemini request failed or timed out.")
+    except Exception as exc:
+        status_code = getattr(exc, "code", None)
+        reason = getattr(exc, "message", "") or ""
+        if "AIza" in str(reason):
+            reason = "redacted"
+        logger.error(
+            "Ask the Match Gemini request failed | error=%s status=%s detail=%s",
+            type(exc).__name__,
+            status_code,
+            str(reason)[:160],
+        )
         raise AskServiceUnavailableError("The match assistant is temporarily unavailable.")
 
     answer = (getattr(response, "text", None) or "").strip()

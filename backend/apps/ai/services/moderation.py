@@ -73,7 +73,7 @@ class ModerationResult:
 def _create_genai_client(api_key: str, timeout_ms: int):
     return genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=timeout_ms),
+        http_options=types.HttpOptions(timeout=timeout_ms, api_version="v1beta"),
     )
 
 
@@ -113,8 +113,17 @@ def moderate_chat_message(
                 response_json_schema=_ModerationSchema.model_json_schema(),
             ),
         )
-    except Exception:
-        logger.exception("Gemini moderation request failed or timed out.")
+    except Exception as exc:
+        status_code = getattr(exc, "code", None)
+        reason = getattr(exc, "message", "") or ""
+        if "AIza" in str(reason):
+            reason = "redacted"
+        logger.error(
+            "Gemini moderation request failed | error=%s status=%s detail=%s",
+            type(exc).__name__,
+            status_code,
+            str(reason)[:160],
+        )
         raise ModerationServiceUnavailableError("Moderation service unavailable.")
 
     raw_text = getattr(response, "text", None)

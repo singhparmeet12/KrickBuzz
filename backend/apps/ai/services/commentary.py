@@ -42,7 +42,7 @@ _COMMENTARY_SYSTEM_INSTRUCTION = (
 def _create_genai_client(api_key: str, timeout_ms: int):
     return genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=timeout_ms),
+        http_options=types.HttpOptions(timeout=timeout_ms, api_version="v1beta"),
     )
 
 
@@ -207,12 +207,18 @@ def process_commentary_job(
         generated_text, model_name = _generate_with_gemini(context, client=client)
     except Exception as exc:
         # Store only safe error summary (never API keys or prompts).
+        status_code = getattr(exc, "code", None)
+        reason = getattr(exc, "message", "") or ""
+        if "AIza" in str(reason):
+            reason = "redacted"
         error_note = f"{type(exc).__name__}"[:255]
         logger.warning(
-            "Gemini commentary attempt failed | match=%s seq=%d error=%s",
+            "Gemini commentary attempt failed | match=%s seq=%d error=%s status=%s detail=%s",
             ball.match_id,
             ball.seq,
             error_note,
+            status_code,
+            str(reason)[:160],
         )
 
     # Step 3: Persist outcome atomically with row lock + double-check duplicate protection.
