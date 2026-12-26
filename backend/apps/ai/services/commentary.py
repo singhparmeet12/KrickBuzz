@@ -114,8 +114,7 @@ def _generate_with_gemini(context: dict, *, client=None) -> tuple[str, str]:
         contents=json.dumps(context, separators=(",", ":")),
         config=types.GenerateContentConfig(
             system_instruction=_COMMENTARY_SYSTEM_INSTRUCTION,
-            temperature=0.5,
-            max_output_tokens=80,
+            max_output_tokens=120,
         ),
     )
     text = (getattr(response, "text", None) or "").strip()

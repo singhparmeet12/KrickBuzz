@@ -90,6 +90,14 @@ class Command(BaseCommand):
                 "monotonic seq numbers (for always-on public demo hosting)."
             ),
         )
+        parser.add_argument(
+            "--wait-for-lock",
+            action="store_true",
+            help=(
+                "Wait and retry acquiring the Redis leader lock during rolling deploys "
+                "instead of exiting immediately when an outgoing instance still holds it."
+            ),
+        )
 
     def _handle_shutdown(self, signum, _frame):
         logger.info("Shutdown signal (%s) received; stopping simulator gracefully.", signum)
@@ -128,6 +136,7 @@ class Command(BaseCommand):
         innings_break_seconds: float = float(options["innings_break_seconds"])
         max_balls: int | None = options["max_balls"]
         auto_loop: bool = bool(options["loop"])
+        wait_for_lock: bool = bool(options["wait_for_lock"])
 
         if interval < 0:
             raise CommandError("--interval must be >= 0.")
@@ -148,7 +157,18 @@ class Command(BaseCommand):
         lock_ttl = max(int(interval * 4) + 10, 15)
         lock = _build_leader_lock(match_id, ttl_seconds=lock_ttl)
 
-        if not lock.acquire():
+        acquired = lock.acquire()
+        while not acquired and wait_for_lock and not self._stop_requested:
+            logger.info(
+                "Leader lock for '%s' currently held by another instance; retrying in 3s.",
+                match_id,
+            )
+            self._sleep_interruptible(3.0)
+            if self._stop_requested:
+                break
+            acquired = lock.acquire()
+
+        if not acquired:
             logger.info("Another simulator instance already holds the leader lock for '%s'. Exiting.", match_id)
             self.stdout.write(
                 f"Simulator skipped: leader lock already held for match '{match_id}'."

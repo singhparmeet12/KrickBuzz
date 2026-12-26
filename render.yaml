@@ -45,9 +45,9 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: "gemini-2.5-flash"
+        value: "gemini-3.5-flash-lite"
       - key: GEMINI_TIMEOUT_MS
-        value: "5000"
+        value: "8000"
       - key: COMMENTARY_MAX_RETRIES
         value: "3"
       - key: COMMENTARY_WORKER_POLL_SECONDS

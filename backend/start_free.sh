@@ -19,7 +19,7 @@ cleanup() {
 }
 trap cleanup SIGTERM SIGINT EXIT
 
-python manage.py run_demo_simulator --match-id "${SIMULATOR_MATCH_ID:-demo}" --interval "${SIMULATOR_INTERVAL_SECONDS:-2.5}" --loop &
+python manage.py run_demo_simulator --match-id "${SIMULATOR_MATCH_ID:-demo}" --interval "${SIMULATOR_INTERVAL_SECONDS:-2.5}" --loop --wait-for-lock &
 SIM_PID=$!
 
 python manage.py run_commentary_worker --poll-seconds "${COMMENTARY_WORKER_POLL_SECONDS:-1.0}" --batch-size 10 &

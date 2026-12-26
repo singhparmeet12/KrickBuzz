@@ -109,7 +109,6 @@ def moderate_chat_message(
             contents=f"Evaluate this cricket fan chat message:\n{text}",
             config=types.GenerateContentConfig(
                 system_instruction=_SYSTEM_INSTRUCTION,
-                temperature=0.0,
                 response_mime_type="application/json",
                 response_json_schema=_ModerationSchema.model_json_schema(),
             ),

@@ -243,8 +243,7 @@ def ask_the_match(
             contents=prompt,
             config=types.GenerateContentConfig(
                 system_instruction=_ASK_SYSTEM_INSTRUCTION,
-                temperature=0.0,
-                max_output_tokens=220,
+                max_output_tokens=260,
             ),
         )
     except Exception:
