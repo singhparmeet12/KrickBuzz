@@ -31,6 +31,44 @@ def match_group_name(match_id: str) -> str:
     return f"match_{match_id}"
 
 
+def publish_chat_event(match_id: str, message_payload: dict) -> bool:
+    """
+    Publish an accepted, committed chat message to the match's Channels group.
+
+    Returns True when sent, False otherwise. Never raises so Redis outages
+    cannot roll back a successfully persisted chat message.
+    """
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        logger.warning(
+            "Channel layer unavailable; skipped chat broadcast for match=%s",
+            match_id,
+        )
+        return False
+
+    payload = {
+        "type": "chat",
+        "matchId": match_id,
+        "message": message_payload,
+    }
+    try:
+        group = match_group_name(match_id)
+        async_to_sync(channel_layer.group_send)(
+            group,
+            {
+                "type": "chat.event",
+                "payload": payload,
+            },
+        )
+        return True
+    except Exception:
+        logger.exception(
+            "Failed to publish chat WS event for match=%s (message remains persisted in DB).",
+            match_id,
+        )
+        return False
+
+
 def publish_leaderboard_event(
     match_id: str,
     rankings: list[dict],

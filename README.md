@@ -85,6 +85,16 @@ cd backend
 - `GET /api/matches/:id/balls?since=<seq>` (Public) — returns `{ "balls": [...] }` containing every persisted delivery with `seq > since` ordered ascending (`404` unknown match, `400` invalid `since`). Optional `?limit=<1..1000>`.
 - `POST /api/matches/:id/simulate` (Admin Bearer JWT only — `401` anonymous, `403` `FAN`, `409` non-`LIVE` match) — generates and persists one delivery using the same atomic engine as the background worker, ignoring any client-supplied scoring fields.
 
+### Fan Chat & Gemini Moderation (Phase 6)
+- `GET /api/matches/:id/chat?limit=50` (Public) — returns `{ "matchId": "demo", "messages": [...] }` containing the newest accepted messages (default `50`, max `100`) ordered chronologically (`id`, `matchId`, `displayName`, `text`, `moderationStatus`, `createdAt`). No private user data exposed.
+- `POST /api/matches/:id/chat` (Auth Bearer JWT — `FAN` or `ADMIN`)
+  ```json
+  { "text": "What a brilliant shot!" }
+  ```
+  - **Rate limit:** max **5 messages per user per 10 seconds** via atomic Redis Lua sliding window (HTTP `429` + `Retry-After` header). `DEBUG=true` allows a single-process fallback when `REDIS_URL` is unset; production (`DEBUG=false`) fails closed with `503`.
+  - **Moderation:** Google Gemini (`google-genai` SDK) structured JSON output with `GEMINI_TIMEOUT_MS` (default `5000ms`). Blocked messages return HTTP `422` (`{"error": "message_rejected", "detail": "...", "category": "..."}`) and are never persisted or broadcast. Missing API key, timeouts, provider outages, or malformed responses fail closed with HTTP `503`. Rejected/failed attempts release the rate-limit slot.
+  - **WebSocket event:** Accepted messages broadcast on `/ws?matchId=<id>` as `{ "type": "chat", "matchId": "demo", "message": { "id", "displayName", "text", "createdAt" } }` strictly after DB commit.
+
 ### Predictions & Leaderboard (Phase 5)
 - `POST /api/matches/:id/predictions` (Auth Bearer JWT — `FAN` or `ADMIN`; `401` anonymous, `400` invalid input, `404` unknown match, `409` duplicate / over locked / match completed)
   ```json
@@ -150,7 +160,7 @@ cd backend
 - [x] **Phase 3:** Cricket scoring engine, atomic `seq` generator, scoreboard, `run_demo_simulator` worker (Redis lock), `GET /api/matches/:id/balls`, admin `POST /api/matches/:id/simulate`
 - [x] **Phase 4:** Native Django Channels WebSocket `/ws?matchId=<id>&since=<seq>`, race-free replay/buffer reconciliation, post-commit broadcast, 50-client load script
 - [x] **Phase 5:** Over predictions, authoritative Match-locked over locking, idempotent scoring (10/3/0), public leaderboard API, WS leaderboard broadcast
-- [ ] **Phase 6:** Fan chat, rate limiting (5/10s) & Gemini moderation (`422` block)
+- [x] **Phase 6:** Fan chat API, atomic Redis Lua rate limiting (5/10s), fail-closed Gemini moderation (`422` / `503`), WS `chat` broadcast
 - [ ] **Phase 7:** Async Gemini ball commentary & grounded Ask the Match
 - [ ] **Phase 8:** Premium dark mobile-first Next.js frontend
 - [ ] **Phase 9:** Full automated test suite, 50-client WS load test & security review
