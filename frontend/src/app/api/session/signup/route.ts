@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getInternalApiBaseUrl } from "@/lib/config";
-import { attachAuthCookie } from "@/lib/server-auth";
+import { attachAuthCookie, validateSameOrigin } from "@/lib/server-auth";
 
 export async function POST(req: NextRequest) {
+  const originError = validateSameOrigin(req);
+  if (originError) return originError;
+
   try {
     const body = await req.json();
     const upstream = await fetch(`${getInternalApiBaseUrl()}/api/auth/signup`, {

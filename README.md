@@ -199,6 +199,24 @@ npm run build
 ### Auth Strategy Note
 The frontend authenticates via Next.js App Router Route Handlers (`/api/session/login`, `/api/session/signup`, `/api/session/me`, `/api/session/logout`) and protected proxy routes (`/api/proxy/matches/[id]/predictions`, `/api/proxy/matches/[id]/chat`). The Django JWT is stored strictly inside an `HttpOnly; SameSite=Lax` cookie (`Secure` in production) and is **never** placed in `localStorage` or exposed to browser JavaScript.
 
+### QA, Security Audit & Verification Status (Phase 9)
+- **Backend checks:** `manage.py check` (`0` issues), `makemigrations --check --dry-run` (`No changes detected`), `manage.py test` (**94 passed, 0 failed, 4 skipped**).
+- **Frontend checks:** `npm run lint` (`0` errors/warnings), `npm run typecheck` (`0` errors), `npm run build` (`11/11` routes built cleanly).
+- **Security hardening completed:**
+  - `validateSameOrigin()` CSRF/Origin defense-in-depth added to all state-changing Next.js BFF Route Handlers (`/api/session/login`, `/signup`, `/logout`, `/api/proxy/matches/[id]/predictions`, `/chat`).
+  - Strict `MATCH_ID_RE` validation added on Next.js proxy routes so arbitrary paths cannot reach `INTERNAL_API_BASE_URL`.
+  - Production startup guard added in `config/settings.py`: when `DJANGO_DEBUG=false`, `DJANGO_SECRET_KEY` must be unique and `>= 32` characters, plus `SECURE_CONTENT_TYPE_NOSNIFF`, `X_FRAME_OPTIONS="DENY"`, `SECURE_PROXY_SSL_HEADER`, `SESSION_COOKIE_SECURE`, and `CSRF_COOKIE_SECURE`.
+  - Secret scan (`git grep`) found zero committed API keys or private keys.
+- **`npm audit` status:** 2 transitive advisories (1 moderate, 1 high) in `postcss <= 8.5.22` bundled inside `next@15.5.31`. Build-time CSS tooling only (not exposed to user-supplied CSS at runtime); safe upgrade requires major `next@16` bump (deliberately not forced via `--force`).
+- **50-Client WebSocket Load Test (Single-Process Daphne / `InMemoryChannelLayer`):**
+  - `50/50` connected in `0.64s`, `0` failed, `150/150` replayed ball messages (`seq 1–3`), `0` missing gaps, `0` duplicates, `0` out-of-order.
+  - Note: live Redis-backed pub/sub latency test (`ws_load_test.py` with active simulator + `REDIS_URL`) has **not** yet been run in this local environment.
+- **Unverified Infrastructure Prerequisites (Required Before Public Production Sign-Off):**
+  - PostgreSQL (`DATABASE_URL` — Neon) migrations & concurrency tests (`test_postgresql_*`).
+  - Live Redis (`REDIS_URL`) Channels fan-out & Lua chat rate-limiter tests (`TEST_REDIS_URL`).
+  - Live Gemini (`GEMINI_API_KEY`) moderation, commentary, and Ask the Match smoke tests.
+  - Interactive browser/responsive audit (`1440px` / `1024px` / `390px`) via Playwright or Chrome DevTools (not installed/enabled locally).
+
 ## Development Phases
 
 - [x] **Phase 1:** Repository setup, architecture, Django project, models, migrations, `/api/health`
@@ -209,5 +227,5 @@ The frontend authenticates via Next.js App Router Route Handlers (`/api/session/
 - [x] **Phase 6:** Fan chat API, atomic Redis Lua rate limiting (5/10s), fail-closed Gemini moderation (`422` / `503`), WS `chat` broadcast
 - [x] **Phase 7:** Async PostgreSQL-queued Gemini ball commentary worker, WS `commentary` event, DB-grounded `POST /api/matches/:id/ask`
 - [x] **Phase 8:** Premium dark mobile-first Next.js frontend (`/`, `/matches/[id]`, `/login`, `/signup`) with `HttpOnly` cookie BFF auth & shared WS hook
-- [ ] **Phase 9:** Full automated test suite, 50-client WS load test & security review
+- [x] **Phase 9:** Security audit, BFF CSRF/Origin & production `SECRET_KEY` hardening, `npm audit`, 50-client Daphne WS load test
 - [ ] **Phase 10:** Production deployment (Vercel + Render + Neon + Redis) & final docs

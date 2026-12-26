@@ -22,10 +22,8 @@ load_dotenv(BASE_DIR.parent / ".env")
 # ---------------------------------------------------------------------------
 # Core Django Settings
 # ---------------------------------------------------------------------------
-SECRET_KEY = os.getenv(
-    "DJANGO_SECRET_KEY",
-    "dev-only-insecure-secret-key-change-in-production",
-)
+_DEV_FALLBACK_SECRET = "dev-only-insecure-secret-key-change-in-production"
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", _DEV_FALLBACK_SECRET)
 DEBUG = os.getenv("DJANGO_DEBUG", "true").lower() in ("1", "true", "yes")
 
 ALLOWED_HOSTS = [
@@ -36,6 +34,12 @@ ALLOWED_HOSTS = [
 
 # Detect test execution so local tests never accidentally depend on remote services.
 TESTING = "test" in sys.argv
+
+if not DEBUG and not TESTING:
+    if SECRET_KEY == _DEV_FALLBACK_SECRET or len(SECRET_KEY) < 32:
+        raise RuntimeError(
+            "DJANGO_SECRET_KEY must be set to a unique value of at least 32 characters when DJANGO_DEBUG is false."
+        )
 
 # ---------------------------------------------------------------------------
 # Applications
@@ -206,6 +210,14 @@ CORS_ALLOW_CREDENTIALS = True
 
 # Request body size limit (1 MB) to prevent abuse.
 DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
+
+# Baseline HTTP security headers (TLS proxy header active behind Render/reverse proxy).
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"
+if not DEBUG and not TESTING:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 # ---------------------------------------------------------------------------
 # Internationalization & Static Files
