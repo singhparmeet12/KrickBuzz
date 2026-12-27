@@ -149,12 +149,12 @@ export function MatchCentreClient({ matchId }: { matchId: string }) {
         lastSeq={lastSeq}
       />
 
-      {/* Mobile Tabbed View (< lg) */}
+      {/* Mobile Tabbed View (< lg) — 5-col grid so ALL tabs incl. Ask AI stay visible */}
       <div className="lg:hidden">
         <div
           role="tablist"
           aria-label="Match centre sections"
-          className="kb-tablist mb-3 flex overflow-x-auto border-b border-[#1c2228]"
+          className="kb-tablist mb-3 grid grid-cols-5 border-b border-[#1c2228] bg-[#0c0f12] rounded-t-md"
         >
           {MOBILE_TABS.map((tab, idx) => {
             const Icon = tab.icon;
@@ -172,12 +172,12 @@ export function MatchCentreClient({ matchId }: { matchId: string }) {
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setMobileTab(tab.id)}
                 onKeyDown={(e) => handleMobileKeyDown(e, idx)}
-                className={`kb-tab inline-flex shrink-0 items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold transition-colors ${
+                className={`kb-tab flex min-h-12 flex-col items-center justify-center gap-1 px-1 py-2 text-[11px] font-semibold transition-colors ${
                   selected ? "text-emerald-300" : "text-[#9aa4af] hover:text-white"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                {tab.label}
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="whitespace-nowrap">{tab.label}</span>
               </button>
             );
           })}
