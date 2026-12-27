@@ -29,30 +29,63 @@ export function PredictionsPanel({ match, balls }: PredictionsPanelProps) {
   const { user } = useAuth();
   const { pushToast } = useToast();
 
+  const currentOver = useMemo(
+    () => parseCurrentOver(match.oversDisplay),
+    [match.oversDisplay]
+  );
+  const completedOvers = Math.max(currentOver - 1, 0);
+
   const defaultOver = useMemo(
-    () => Math.min(parseCurrentOver(match.oversDisplay) + 1, match.oversLimit),
-    [match.oversDisplay, match.oversLimit]
+    () => Math.min(currentOver + 1, match.oversLimit),
+    [currentOver, match.oversLimit]
   );
 
   const [innings, setInnings] = useState<number>(match.currentInnings);
-  const [targetOver, setTargetOver] = useState<number>(defaultOver);
+  const [targetOverText, setTargetOverText] = useState<string>(String(defaultOver));
   const [bucket, setBucket] = useState<PredictionBucket>("6-10");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [myPredictions, setMyPredictions] = useState<PredictionRecord[]>([]);
 
+  const targetOver = useMemo(() => {
+    const parsed = Number.parseInt(targetOverText, 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }, [targetOverText]);
+
+  const isTargetOverValid = targetOver >= 1 && targetOver <= match.oversLimit;
+
   useEffect(() => {
     if (innings < match.currentInnings) {
       setInnings(match.currentInnings);
+      setTargetOverText(String(Math.min(currentOver + 1, match.oversLimit)));
     }
-  }, [innings, match.currentInnings]);
+  }, [innings, match.currentInnings, currentOver, match.oversLimit]);
 
-  // Reflect authoritative server locking rule: locked once ANY ball exists in that over.
+  // Match authoritative server locking rule (loop-safe: ignores old-loop balls).
   const isSelectedOverLocked = useMemo(() => {
     if (match.status === "COMPLETED") return true;
     if (innings < match.currentInnings) return true;
-    return balls.some((b) => b.innings === innings && b.overNumber === targetOver);
-  }, [balls, innings, match.currentInnings, match.status, targetOver]);
+    if (innings > match.currentInnings) return false;
+    if (!isTargetOverValid) return false;
+    if (targetOver <= completedOvers) return true;
+    if (targetOver > currentOver) return false;
+    // Exact current over: locked only if the latest persisted ball belongs to it.
+    const latestBall = balls[balls.length - 1];
+    return Boolean(
+      latestBall &&
+        latestBall.innings === innings &&
+        latestBall.overNumber === targetOver
+    );
+  }, [
+    balls,
+    completedOvers,
+    currentOver,
+    innings,
+    isTargetOverValid,
+    match.currentInnings,
+    match.status,
+    targetOver,
+  ]);
 
   const alreadySubmittedForTarget = myPredictions.find(
     (p) => p.innings === innings && p.over === targetOver
@@ -60,7 +93,9 @@ export function PredictionsPanel({ match, balls }: PredictionsPanelProps) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!user || isSelectedOverLocked || alreadySubmittedForTarget) return;
+    if (!user || !isTargetOverValid || isSelectedOverLocked || alreadySubmittedForTarget) {
+      return;
+    }
 
     setSubmitting(true);
     setError(null);
@@ -145,13 +180,23 @@ export function PredictionsPanel({ match, balls }: PredictionsPanelProps) {
               </label>
               <input
                 id="pred-over"
-                type="number"
-                min={1}
-                max={match.oversLimit}
-                value={targetOver}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={2}
+                placeholder={String(defaultOver)}
+                value={targetOverText}
                 onChange={(e) => {
-                  const val = Number(e.target.value);
-                  if (Number.isFinite(val)) setTargetOver(val);
+                  const cleaned = e.target.value.replace(/\D/g, "").replace(/^0+/, "");
+                  setTargetOverText(cleaned);
+                  setError(null);
+                }}
+                onBlur={() => {
+                  if (!targetOverText) {
+                    setTargetOverText(String(defaultOver));
+                  } else if (targetOver > match.oversLimit) {
+                    setTargetOverText(String(match.oversLimit));
+                  }
                 }}
                 className="h-9 w-full rounded-md border border-[#2a333d] bg-[#0c0f12] px-2.5 font-mono text-sm text-white focus:border-emerald-500 focus:outline-none"
               />
@@ -160,7 +205,7 @@ export function PredictionsPanel({ match, balls }: PredictionsPanelProps) {
 
           <fieldset>
             <legend className="mb-1.5 text-[11px] font-medium tracking-wider text-[#9aa4af] uppercase">
-              Total runs in over {targetOver} (incl. extras)
+              Total runs in over {isTargetOverValid ? targetOver : "—"} (incl. extras)
             </legend>
             <div className="grid grid-cols-3 gap-2">
               {BUCKETS.map((opt) => {
@@ -170,7 +215,7 @@ export function PredictionsPanel({ match, balls }: PredictionsPanelProps) {
                     key={opt.value}
                     type="button"
                     aria-pressed={selected}
-                    disabled={isSelectedOverLocked || Boolean(alreadySubmittedForTarget) || submitting}
+                    disabled={!isTargetOverValid || isSelectedOverLocked || Boolean(alreadySubmittedForTarget) || submitting}
                     onClick={() => setBucket(opt.value)}
                     className={`flex flex-col items-center rounded-md border px-2 py-2.5 text-center transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       selected
@@ -186,7 +231,13 @@ export function PredictionsPanel({ match, balls }: PredictionsPanelProps) {
             </div>
           </fieldset>
 
-          {isSelectedOverLocked && (
+          {!isTargetOverValid && (
+            <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-200">
+              Enter an over number between 1 and {match.oversLimit}.
+            </p>
+          )}
+
+          {isTargetOverValid && isSelectedOverLocked && (
             <p className="flex items-center gap-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-200">
               <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               {match.status === "COMPLETED"
@@ -215,7 +266,7 @@ export function PredictionsPanel({ match, balls }: PredictionsPanelProps) {
 
           <button
             type="submit"
-            disabled={isSelectedOverLocked || Boolean(alreadySubmittedForTarget) || submitting}
+            disabled={!isTargetOverValid || isSelectedOverLocked || Boolean(alreadySubmittedForTarget) || submitting}
             className="h-9 w-full rounded-md bg-emerald-600 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
           >
             {submitting ? "Submitting…" : "Lock Prediction"}

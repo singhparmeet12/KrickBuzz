@@ -209,6 +209,68 @@ class PredictionsAPITests(TestCase):
         )
         self.assertEqual(res2.status_code, status.HTTP_201_CREATED)
 
+    def test_looped_demo_match_does_not_lock_future_overs(self):
+        """Old Ball rows from a previous demo loop must NOT lock future overs in the current loop."""
+        # Simulate historical loop #1 balls for innings 2, over 5 (seq 10..15)
+        for idx in range(6):
+            Ball.objects.create(
+                match=self.match,
+                innings=2,
+                seq=10 + idx,
+                over_number=5,
+                ball_number=idx + 1,
+                batter_runs=4,
+                total_runs=4,
+                striker="Rohit Sharma",
+                non_striker="Virat Kohli",
+                bowler="Mitchell Starc",
+            )
+        # Current match state is loop #2, innings 2, 1.1 overs (7 legal balls -> over 2 in progress)
+        self.match.current_innings = 2
+        self.match.legal_balls = 7
+        self.match.last_seq = 100
+        self.match.save()
+        Ball.objects.create(
+            match=self.match,
+            innings=2,
+            seq=100,
+            over_number=2,
+            ball_number=1,
+            batter_runs=1,
+            total_runs=1,
+            striker="Pat Cummins",
+            non_striker="Glenn Maxwell",
+            bowler="Arshdeep Singh",
+        )
+
+        client = _auth_client(self.fan1)
+        # Over 2 has started in current loop -> 409 locked
+        locked_res = client.post(self.url, {"innings": 2, "over": 2, "bucket": "6-10"}, format="json")
+        self.assertEqual(locked_res.status_code, status.HTTP_409_CONFLICT)
+
+        # Over 5 has NOT started in current loop despite old loop #1 rows -> 201 unlocked!
+        future_res = client.post(self.url, {"innings": 2, "over": 5, "bucket": "6-10"}, format="json")
+        self.assertEqual(future_res.status_code, status.HTTP_201_CREATED)
+
+        # Scoring a fresh loop #2 over 5 (total 6 runs) must NOT include old loop #1's 24 runs!
+        for idx in range(6):
+            Ball.objects.create(
+                match=self.match,
+                innings=2,
+                seq=120 + idx,
+                over_number=5,
+                ball_number=idx + 1,
+                batter_runs=1,
+                total_runs=1,
+                striker="Pat Cummins",
+                non_striker="Glenn Maxwell",
+                bowler="Arshdeep Singh",
+            )
+        scored = score_completed_over("demo", 2, 5)
+        self.assertIsNotNone(scored)
+        self.assertEqual(scored["actualRuns"], 6)
+        self.assertEqual(scored["actualBucket"], "6-10")
+
     def test_incomplete_over_with_six_deliveries_including_wide_not_scored(self):
         submit_prediction(
             user=self.fan1,

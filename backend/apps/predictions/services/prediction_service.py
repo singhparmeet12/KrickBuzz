@@ -6,7 +6,6 @@ and over-start delivery writes, eliminating race conditions.
 """
 
 from django.db import IntegrityError, transaction
-from django.db.models import Sum
 from django.utils import timezone
 
 from apps.matches.models import Ball, Match
@@ -36,8 +35,66 @@ class InvalidPredictionError(PredictionError):
     """Raised when innings or over_number violates match constraints."""
 
 
-def has_over_started(match_id: str, innings: int, over_number: int) -> bool:
-    """Return True if at least one delivery (legal or illegal) exists for this over."""
+def _current_over_balls_desc(match_id: str, innings: int, over_number: int) -> list[Ball]:
+    """
+    Return the contiguous tail of deliveries for the MOST RECENT occurrence of
+    (match_id, innings, over_number), avoiding cross-loop contamination when
+    continuous demo matches restart with preserved monotonic `seq`.
+    """
+    candidates = list(
+        Ball.objects.filter(
+            match_id=match_id,
+            innings=innings,
+            over_number=over_number,
+        ).order_by("-seq")[:40]
+    )
+    if not candidates:
+        return []
+    contiguous = [candidates[0]]
+    prev_seq = candidates[0].seq
+    for ball in candidates[1:]:
+        if prev_seq - ball.seq == 1:
+            contiguous.append(ball)
+            prev_seq = ball.seq
+        else:
+            break
+    return contiguous
+
+
+def has_over_started(
+    match_id: str,
+    innings: int,
+    over_number: int,
+    *,
+    match: Match | None = None,
+) -> bool:
+    """
+    Return True if the target over has started in the CURRENT match loop.
+
+    When `match` is provided (always true inside `submit_prediction`), we
+    compare strictly against the active innings/over state and the latest
+    delivery so old balls from previous demo loops never lock future overs.
+    """
+    if match is not None:
+        if innings < match.current_innings:
+            return True
+        if innings > match.current_innings:
+            return False
+        completed_overs = match.legal_balls // 6
+        current_over = completed_overs + 1
+        if over_number <= completed_overs:
+            return True
+        if over_number > current_over:
+            return False
+        # Target is the exact current over: locked once ANY ball (incl. wide/no-ball)
+        # has been bowled in it as the latest delivery.
+        latest = Ball.objects.filter(match_id=match_id).order_by("-seq").only("innings", "over_number").first()
+        return bool(
+            latest is not None
+            and latest.innings == innings
+            and latest.over_number == over_number
+        )
+
     return Ball.objects.filter(
         match_id=match_id,
         innings=innings,
@@ -46,14 +103,9 @@ def has_over_started(match_id: str, innings: int, over_number: int) -> bool:
 
 
 def is_over_complete(match_id: str, innings: int, over_number: int) -> bool:
-    """Return True when at least 6 LEGAL deliveries have been persisted for this over."""
-    legal_count = Ball.objects.filter(
-        match_id=match_id,
-        innings=innings,
-        over_number=over_number,
-        is_legal=True,
-    ).count()
-    return legal_count >= 6
+    """Return True when the latest occurrence of this over has >= 6 LEGAL deliveries."""
+    recent_over_balls = _current_over_balls_desc(match_id, innings, over_number)
+    return sum(1 for ball in recent_over_balls if ball.is_legal) >= 6
 
 
 def submit_prediction(
@@ -97,7 +149,7 @@ def submit_prediction(
                 f"Innings {innings} has already concluded; predictions are closed."
             )
 
-        if has_over_started(match_id, innings, over_number):
+        if has_over_started(match_id, innings, over_number, match=match):
             raise PredictionLockedError(
                 f"Predictions for innings {innings}, over {over_number} are locked because the over has already started."
             )
@@ -149,14 +201,8 @@ def score_completed_over(match_id: str, innings: int, over_number: int) -> dict 
         if not is_over_complete(match_id, innings, over_number):
             return None
 
-        actual_runs = (
-            Ball.objects.filter(
-                match_id=match_id,
-                innings=innings,
-                over_number=over_number,
-            ).aggregate(total=Sum("total_runs"))["total"]
-            or 0
-        )
+        recent_over_balls = _current_over_balls_desc(match_id, innings, over_number)
+        actual_runs = sum(ball.total_runs for ball in recent_over_balls)
 
         unscored = list(
             Prediction.objects.select_for_update()

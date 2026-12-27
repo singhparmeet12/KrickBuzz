@@ -6,7 +6,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { MatchCard } from "@/components/matches/MatchCard";
-import { SkeletonBlock } from "@/components/ui/Skeleton";
+import { OfflineBanner, SkeletonBlock, SlowLoadNotice } from "@/components/ui/Skeleton";
 import { MatchStatusBadge } from "@/components/ui/StatusBadge";
 import { fetchMatchBalls, fetchMatches } from "@/lib/api";
 import {
@@ -119,6 +119,7 @@ export function HomeClient() {
                   fill
                   priority
                   fetchPriority="high"
+                  quality={78}
                   sizes="(max-width: 1023px) 100vw, 56vw"
                   className="object-cover object-[76%_46%] scale-[1.08] sm:scale-100 sm:object-[72%_46%] lg:object-[74%_45%]"
                 />
@@ -144,9 +145,13 @@ export function HomeClient() {
           </div>
 
           {/* Featured Live Match Broadcast Strip (real API data only) */}
-          <div className="relative z-10 mt-4 lg:-mt-2">
+          <div className="relative z-10 mt-4 space-y-2.5 lg:-mt-2">
+            <OfflineBanner />
             {loading ? (
-              <SkeletonBlock className="h-36 w-full rounded-lg lg:h-28" />
+              <div className="space-y-2.5">
+                <SkeletonBlock className="h-32 w-full rounded-lg lg:h-28" />
+                <SlowLoadNotice label="Fetching live match scorecards…" />
+              </div>
             ) : error ? (
               <div className="flex flex-col gap-3 rounded-lg border border-amber-500/30 bg-[#101417]/95 p-5 backdrop-blur-sm sm:flex-row sm:items-center sm:justify-between">
                 <div>

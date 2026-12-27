@@ -3,7 +3,7 @@
 import { AlertCircle, ArrowLeft, Bot, MessageSquare, RefreshCw, Target, Trophy, Activity } from "lucide-react";
 import Link from "next/link";
 import { useRef, useState, type KeyboardEvent } from "react";
-import { SkeletonBlock } from "@/components/ui/Skeleton";
+import { OfflineBanner, SkeletonBlock, SlowLoadNotice } from "@/components/ui/Skeleton";
 import { useMatchLive } from "@/hooks/useMatchLive";
 import { AskMatchPanel } from "./AskMatchPanel";
 import { BallByBallFeed } from "./BallByBallFeed";
@@ -72,6 +72,8 @@ export function MatchCentreClient({ matchId }: { matchId: string }) {
   if (loading) {
     return (
       <div className="mx-auto max-w-7xl space-y-4 px-4 py-6 sm:px-6">
+        <OfflineBanner />
+        <SlowLoadNotice label="Syncing live scoreboard and recent deliveries…" />
         <SkeletonBlock className="h-44 w-full rounded-lg" />
         <div className="grid gap-4 lg:grid-cols-[1fr_380px]">
           <SkeletonBlock className="h-[460px] w-full rounded-lg" />
@@ -121,6 +123,7 @@ export function MatchCentreClient({ matchId }: { matchId: string }) {
 
   return (
     <div className="mx-auto max-w-7xl space-y-4 px-4 py-5 sm:px-6 sm:py-6">
+      <OfflineBanner />
       <div className="flex items-center justify-between gap-2">
         <Link
           href="/"

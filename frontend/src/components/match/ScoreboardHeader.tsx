@@ -167,7 +167,7 @@ export function ScoreboardHeader({
           </span>
         </div>
 
-        <div className="flex items-center gap-2 overflow-x-auto pb-0.5 kb-scroll">
+        <div className="kb-tablist flex items-center gap-2 overflow-x-auto">
           <span className="shrink-0 text-[11px] font-medium tracking-wider text-[#7c8793] uppercase">
             Recent
           </span>
@@ -175,8 +175,11 @@ export function ScoreboardHeader({
             <span className="text-xs text-[#7c8793]">Waiting for first ball…</span>
           ) : (
             <ul className="flex items-center gap-1.5" aria-label="Recent deliveries">
-              {recentBalls.slice(-10).map((ball) => (
-                <li key={ball.seq} className="shrink-0">
+              {recentBalls.slice(-8).map((ball, idx, arr) => (
+                <li
+                  key={ball.seq}
+                  className={idx < arr.length - 6 ? "hidden shrink-0 sm:block" : "shrink-0"}
+                >
                   <span
                     title={`Over ${ball.overNumber}.${ball.ballNumber}: ${getBallOutcomeDescription(ball)}`}
                     className={`inline-flex h-7 min-w-7 items-center justify-center rounded border px-1.5 font-mono text-xs font-semibold tabular-nums ${getBallToneClass(ball)}`}

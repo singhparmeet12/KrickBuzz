@@ -59,19 +59,73 @@ function extractFirstFieldError(body: ApiErrorBody): string | null {
   return null;
 }
 
+const REQUEST_TIMEOUT_MS = 25000;
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {},
   fallbackMessage = "Request failed."
 ): Promise<T> {
-  const res = await fetch(url, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers ?? {}),
-    },
-    cache: "no-store",
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+
+  const callerSignal = options.signal;
+  const handleCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      globalThis.clearTimeout(timeoutId);
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", handleCallerAbort, { once: true });
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers ?? {}),
+      },
+      cache: "no-store",
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        408,
+        {
+          detail:
+            "The live server took too long to respond. Please check your connection and tap Retry.",
+        },
+        "Connection timed out."
+      );
+    }
+    if ((err as Error).name === "AbortError") {
+      throw err;
+    }
+    const isOffline =
+      typeof navigator !== "undefined" && navigator.onLine === false;
+    throw new ApiError(
+      0,
+      {
+        detail: isOffline
+          ? "You appear to be offline. Reconnect to the internet and try again."
+          : "Unable to reach the live match server. It may be waking up — please retry in a moment.",
+      },
+      fallbackMessage
+    );
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", handleCallerAbort);
+    }
+  }
 
   if (!res.ok) {
     let body: ApiErrorBody = {};

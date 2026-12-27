@@ -34,6 +34,8 @@ interface UseMatchLiveResult {
 
 const MAX_RECONNECT_DELAY_MS = 10000;
 const REST_POLL_INTERVAL_MS = 5000;
+const INITIAL_BALLS_WINDOW = 60;
+const MAX_LIVE_BALLS = 120;
 
 function ballFromWsEvent(event: WsBallEvent): BallRecord {
   if (event.ball) {
@@ -76,7 +78,9 @@ function mergeBalls(existing: BallRecord[], incoming: BallRecord[]): BallRecord[
       commentary: ball.commentary ?? prev?.commentary ?? null,
     });
   }
-  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return Array.from(bySeq.values())
+    .sort((a, b) => a.seq - b.seq)
+    .slice(-MAX_LIVE_BALLS);
 }
 
 export function useMatchLive(matchId: string): UseMatchLiveResult {
@@ -113,11 +117,12 @@ export function useMatchLive(matchId: string): UseMatchLiveResult {
   const hydrate = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        const [matchesRes, ballsRes, leaderboardRes, chatRes] = await Promise.all([
+        // Fetch lightweight summary, leaderboard, and recent chat first so mobile
+        // devices never download 1,000+ historical loop balls on initial load.
+        const [matchesRes, leaderboardRes, chatRes] = await Promise.all([
           fetchMatches(signal),
-          fetchMatchBalls(matchId, 0, signal),
           fetchLeaderboard(matchId, signal),
-          fetchChatHistory(matchId, 50, signal),
+          fetchChatHistory(matchId, 30, signal),
         ]);
 
         if (unmountedRef.current) return;
@@ -129,6 +134,10 @@ export function useMatchLive(matchId: string): UseMatchLiveResult {
           setLoading(false);
           return;
         }
+
+        const initialSince = Math.max(0, (found.lastSeq ?? 0) - INITIAL_BALLS_WINDOW);
+        const ballsRes = await fetchMatchBalls(matchId, initialSince, signal);
+        if (unmountedRef.current) return;
 
         const latestBall = ballsRes.balls[ballsRes.balls.length - 1];
         setNotFound(false);
